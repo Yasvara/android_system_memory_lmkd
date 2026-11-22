@@ -3961,7 +3961,7 @@ static void __mp_event_psi(enum event_source source, union psi_event_data data,
                 if (perf_sync_request) {
                     const char * tmp = perf_sync_request(PAPP_PERF_TRIGGER);
                     if (tmp != NULL) {
-                        strlcpy(preferred_apps, tmp, strlen(tmp));
+                        strlcpy(preferred_apps, tmp, std::min(strlen(tmp), (size_t)PREFERRED_OUT_LENGTH));
                         free((void *)tmp);
                     }
                 }
@@ -4106,7 +4106,7 @@ static void __mp_event_psi(enum event_source source, union psi_event_data data,
                   if (perf_sync_request) {
                       const char * tmp = perf_sync_request(PAPP_PERF_TRIGGER);
                       if (tmp != NULL) {
-                          strlcpy(preferred_apps, tmp, strlen(tmp));
+                          strlcpy(preferred_apps, tmp, std::min(strlen(tmp), (size_t)PREFERRED_OUT_LENGTH));
                           free((void *)tmp);
                       }
                   }
