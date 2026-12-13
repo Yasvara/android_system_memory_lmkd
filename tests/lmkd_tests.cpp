@@ -20,7 +20,7 @@
 
 #include <android-base/file.h>
 #include <android-base/logging.h>
-#include <android-base/stringprintf.h>
+#include <android-base/strings.h>
 #include <cutils/properties.h>
 #include <gtest/gtest.h>
 #include <liblmkd_utils.h>
@@ -31,12 +31,7 @@
 
 using namespace android::base;
 
-#define INKERNEL_MINFREE_PATH "/sys/module/lowmemorykiller/parameters/minfree"
-
 #define LMKD_LOGCAT_MARKER "lowmemorykiller"
-#define LMKD_KILL_TEMPLATE "Kill \'[^']*\' \\\(%d\\)"
-#define LMKD_REAP_TEMPLATE "Process %d was reaped"
-#define LMKD_REAP_FAIL_TEMPLATE "process_mrelease %d failed"
 
 #define LMKD_KILL_LINE_START LMKD_LOGCAT_MARKER ": Kill"
 #define LMKD_KILLED_LINE_START LMKD_LOGCAT_MARKER ": Process got killed"
@@ -67,11 +62,6 @@ class LmkdTest : public ::testing::Test {
 
         if (!__android_log_is_debuggable()) {
             GTEST_SKIP() << "Must be userdebug build, skipping test";
-        }
-
-        if (!access(INKERNEL_MINFREE_PATH, W_OK)) {
-            GTEST_SKIP() << "Must not have kernel lowmemorykiller driver,"
-                         << " skipping test";
         }
 
         // should be able to turn on lmkd debug information
@@ -244,9 +234,10 @@ TEST_F(LmkdTest, TargetReaping) {
     // wait 200ms for the reaper thread to write its output in the logcat
     usleep(200000);
 
-    std::string regex = StringPrintf("((" LMKD_KILL_TEMPLATE ")|(" LMKD_REAP_TEMPLATE
-                                     ")|(" LMKD_REAP_FAIL_TEMPLATE "))",
-                                     pid, pid, pid);
+    std::string pid_str = std::to_string(pid);
+    std::string regex =
+            StrCat("((Kill '[^']*' \\(", pid_str, "\\))|(Process ", pid_str,
+                   " was reaped)|(process_mrelease ", pid_str, " failed))");
     std::string logcat_out = ReadLogcat(LMKD_LOGCAT_MARKER ":I", regex);
 
     // find kill report

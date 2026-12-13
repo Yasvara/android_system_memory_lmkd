@@ -39,13 +39,12 @@ enum lmk_cmd {
     LMK_START_MONITORING,   /* Start psi monitoring if it was skipped earlier */
     LMK_BOOT_COMPLETED,     /* Notify LMKD boot is completed */
     LMK_PROCS_PRIO,         /* Register processes and set the same oom_adj_score */
-    LMK_UPDATE_LAZY_KILL_FLAG, /* Update lazy kill flag */
 };
 
 /*
  * Max number of targets in LMK_TARGET command.
  */
-#define MAX_TARGETS 9
+#define MAX_TARGETS 6
 
 #define MAX_PROCS_PRIO_RECORD_COUNT 3
 
@@ -63,11 +62,6 @@ enum lmk_cmd {
 #else
 #define CTRL_PACKET_MAX_SIZE (sizeof(int) * MAX_CTRL_PACKET_SIZE)
 #endif
-
-/*
- * Max size of work buffer
- */
-#define BUF_MAX 4096
 
 /* LMKD packet - first int is lmk_cmd followed by payload */
 typedef int LMKD_CTRL_PACKET[CTRL_PACKET_MAX_SIZE / sizeof(int)];
@@ -115,9 +109,6 @@ enum proc_type {
     PROC_TYPE_FIRST,
     PROC_TYPE_APP = PROC_TYPE_FIRST,
     PROC_TYPE_SERVICE,
-    PROC_TYPE_HOME,
-    PROC_TYPE_TOP,
-    PROC_TYPE_TOP_BOUND,
     PROC_TYPE_COUNT,
 };
 
@@ -126,31 +117,12 @@ struct lmk_procprio {
     pid_t pid;
     uid_t uid;
     int oomadj;
-    int weight;
     enum proc_type ptype;
     // Whether this procprio is for lmkd only. If set, the procprio update will
     // not be sent to kernel.
     bool for_lmkd_only;
 };
 #define LMK_PROCPRIO_SIZE (LMK_PROCPRIO_FIELD_COUNT * sizeof(int))
-
-#define LMK_PROCPRIO_FIELD_COUNT_EXT 6
-#define LMK_PROCPRIO_SIZE_EXT (LMK_PROCPRIO_FIELD_COUNT_EXT * sizeof(int))
-
-/*
- * For LMK_PROCPRIO packet get its payload.
- * Warning: no checks performed, caller should ensure valid parameters.
- */
-static inline void lmkd_pack_get_procprio_ext(LMKD_CTRL_PACKET packet, int field_count,
-                                          struct lmk_procprio* params) {
-    params->pid = (pid_t)ntohl(packet[1]);
-    params->uid = (uid_t)ntohl(packet[2]);
-    params->oomadj = ntohl(packet[3]);
-    params->weight = ntohl(packet[4]);
-    /* if field is missing assume PROC_TYPE_APP for backward compatibility */
-    params->ptype = field_count > 4 ? (enum proc_type)ntohl(packet[5]) : PROC_TYPE_APP;
-    params->for_lmkd_only = field_count > 5 ? (bool)ntohl(packet[6]) : false;
-}
 
 /*
  * For LMK_PROCPRIO packet get its payload.
@@ -395,30 +367,6 @@ static inline int lmkd_pack_get_procs_prio(LMKD_CTRL_PACKET packet, struct lmk_p
         params->procs[procs_idx].pid = (pid_t)ntohl(packet[packetIdx++]);
         params->procs[procs_idx].uid = (uid_t)ntohl(packet[packetIdx++]);
         params->procs[procs_idx].oomadj = ntohl(packet[packetIdx++]);
-        params->procs[procs_idx].ptype = (enum proc_type)ntohl(packet[packetIdx++]);
-        params->procs[procs_idx].for_lmkd_only = (bool)ntohl(packet[packetIdx++]);
-    }
-
-    return procs_count;
-}
-
-/*
- * For LMK_PROCS_PRIO packet get its payload.
- * Warning: no checks performed, caller should ensure valid parameters.
- */
-static inline int lmkd_pack_get_procs_prio_ext(LMKD_CTRL_PACKET packet, struct lmk_procs_prio* params,
-                                           const int field_count) {
-    if (field_count < LMK_PROCPRIO_FIELD_COUNT_EXT || (field_count % LMK_PROCPRIO_FIELD_COUNT_EXT) != 0)
-        return -1;
-    const int procs_count = (field_count / LMK_PROCPRIO_FIELD_COUNT_EXT);
-
-    /* Start packet at 1 since 0 is cmd type */
-    int packetIdx = 1;
-    for (int procs_idx = 0; procs_idx < procs_count; procs_idx++) {
-        params->procs[procs_idx].pid = (pid_t)ntohl(packet[packetIdx++]);
-        params->procs[procs_idx].uid = (uid_t)ntohl(packet[packetIdx++]);
-        params->procs[procs_idx].oomadj = ntohl(packet[packetIdx++]);
-        params->procs[procs_idx].weight = ntohl(packet[packetIdx++]);
         params->procs[procs_idx].ptype = (enum proc_type)ntohl(packet[packetIdx++]);
         params->procs[procs_idx].for_lmkd_only = (bool)ntohl(packet[packetIdx++]);
     }

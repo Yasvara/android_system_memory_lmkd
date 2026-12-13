@@ -44,7 +44,7 @@ MemcgVersion memcg_version();
  * Max LMKD reply packet length in bytes
  * Notes about size calculation:
  * 4 bytes for packet type
- * 96 bytes for the LmkKillOccurred fields: memory_stat + kill_stat (note that
+ * 100 bytes for the LmkKillOccurred fields: memory_stat + kill_stat (note that
  *     two of kill_stat's 64-bit fields are encoded as 32-bit fields).
  * 2 bytes for process name string size
  * MAX_TASKNAME_LEN bytes for the process name string
@@ -53,7 +53,7 @@ MemcgVersion memcg_version();
  * - LMKD_REPLY_MAX_SIZE in LmkdConnection.java
  * - KILL_OCCURRED_MSG_SIZE in LmkdStatsReporter.java
  */
-#define LMKD_REPLY_MAX_SIZE 230
+#define LMKD_REPLY_MAX_SIZE 234
 
 /* LMK_MEMORY_STATS packet payload */
 struct memory_stat {
@@ -72,7 +72,6 @@ enum kill_reasons {
     NONE = -1, /* To denote no kill condition */
     PRESSURE_AFTER_KILL = 0,
     NOT_RESPONDING,
-    CRITICAL_KILL=NOT_RESPONDING,
     LOW_SWAP_AND_THRASHING,
     LOW_MEM_AND_SWAP,
     LOW_MEM_AND_THRASHING,
@@ -80,9 +79,6 @@ enum kill_reasons {
     LOW_MEM_AND_SWAP_UTIL,
     LOW_FILECACHE_AFTER_THRASHING,
     LOW_MEM,
-    COMPACTION,
-    DIRECT_RECL_AND_THROT,
-    DIRECT_RECL_AND_LOW_MEM,
     DIRECT_RECL_STUCK,
     /* reserve aosp kill 0 ~ 999 */
     VENDOR_KILL_REASON_BASE = 1000,
@@ -101,6 +97,7 @@ struct kill_stat {
     int64_t free_swap_kb;
     int32_t thrashing;
     int32_t max_thrashing;
+    int32_t pid;
 };
 
 /* LMKD reply packet to hold data for the LmkKillOccurred statsd atom */
@@ -123,26 +120,8 @@ size_t lmkd_pack_set_kill_occurred(LMK_KILL_OCCURRED_PACKET packet,
 /**
  * Reads memory stats used to log the statsd atom. Returns non-null ptr on success.
  */
-struct memory_stat* stats_read_memory_stat(bool per_app_memcg, int pid, uid_t uid,
-                                           int64_t rss_bytes, int64_t anon_rss_bytes,
+struct memory_stat* stats_read_memory_stat(int pid, int64_t rss_bytes, int64_t anon_rss_bytes,
                                            int64_t dmabuf_rss_bytes, int64_t swap_bytes);
-
-/**
- * Registers a process taskname by pid, while it is still alive.
- */
-void stats_store_taskname(int pid, const char* taskname);
-
-/**
- * Unregister all process tasknames.
- */
-void stats_purge_tasknames();
-
-/**
- * Unregister a process taskname, e.g. after it has been killed.
- */
-void stats_remove_taskname(int pid);
-
-const char* stats_get_task_name(int pid);
 
 #else /* LMKD_LOG_STATS */
 
@@ -153,19 +132,10 @@ lmkd_pack_set_kill_occurred(LMK_KILL_OCCURRED_PACKET packet __unused,
     return -EINVAL;
 }
 
-static inline struct memory_stat *stats_read_memory_stat(bool per_app_memcg __unused,
-                                    int pid __unused, uid_t uid __unused,
+static inline struct memory_stat *stats_read_memory_stat(int pid __unused,
                                     int64_t rss_bytes __unused, int64_t swap_bytes __unused) {
     return NULL;
 }
-
-static inline void stats_store_taskname(int pid __unused, const char* taskname __unused) {}
-
-static inline void stats_purge_tasknames() {}
-
-static inline void stats_remove_taskname(int pid __unused) {}
-
-static inline const char* stats_get_task_name(int pid __unused) { return NULL; }
 
 #endif /* LMKD_LOG_STATS */
 

@@ -65,6 +65,8 @@ properties:
 
   - `ro.lmk.debug`:              enable lmkd debug logs, Default = false
 
+  - `ro.lmk.log_target_selection`: enable lmkd target selection logs, Default = false
+
   - `ro.lmk.swap_free_low_percentage`: level of free swap as a percentage of the
                                  total swap space used as a threshold to consider
                                  the system as swap space starved. Default = 10

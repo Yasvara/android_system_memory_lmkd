@@ -25,7 +25,6 @@
 #include <android-base/file.h>
 #include <android-base/logging.h>
 #include <android-base/properties.h>
-#include <android-base/stringprintf.h>
 #include <android-base/strings.h>
 #include <cutils/properties.h>
 #include <gtest/gtest.h>
@@ -36,11 +35,9 @@
 
 using namespace android::base;
 
-#define INKERNEL_MINFREE_PATH "/sys/module/lowmemorykiller/parameters/minfree"
 #define LMKDTEST_RESPAWN_FLAG "LMKDTEST_RESPAWN"
 
 #define LMKD_LOGCAT_MARKER "lowmemorykiller"
-#define LMKD_KILL_MARKER_TEMPLATE LMKD_LOGCAT_MARKER ": Kill '%s'"
 #define OOM_MARKER "Out of memory"
 #define OOM_KILL_MARKER "Killed process"
 #define MIN_LOG_SIZE 100
@@ -217,13 +214,6 @@ void runMemStressTest() {
     pid_t pid;
     uid_t uid = getuid();
 
-    // check if in-kernel LMK driver is present
-    if (!access(INKERNEL_MINFREE_PATH, W_OK)) {
-        GTEST_LOG_(INFO) << "Must not have kernel lowmemorykiller driver,"
-                         << " terminating test";
-        return;
-    }
-
     ASSERT_FALSE((sock = lmkd_connect()) < 0)
         << "Failed to connect to lmkd process, err=" << strerror(errno);
 
@@ -308,8 +298,8 @@ TEST(lmkd, check_for_oom) {
 
     // Main test process
     // mark the beginning of the test
-    std::string marker = StringPrintf(
-        "LMKD test start %lu\n", static_cast<unsigned long>(time(nullptr)));
+    std::string marker = StrCat(
+            "LMKD test start ", std::to_string(static_cast<unsigned long>(time(nullptr))), "\n");
     ASSERT_TRUE(writeKmsg(marker));
 
     // get executable complete path
@@ -319,9 +309,8 @@ TEST(lmkd, check_for_oom) {
     std::string test_output;
     if (getuid() != static_cast<unsigned>(AID_ROOT)) {
         // if not root respawn itself as root and capture output
-        std::string command = StringPrintf(
-            "%s=true su root %s 2>&1", LMKDTEST_RESPAWN_FLAG,
-            task_name.c_str());
+        std::string command =
+                StrCat(LMKDTEST_RESPAWN_FLAG, "=true su root ", task_name, " 2>&1");
         std::string test_output = readCommand(command);
         GTEST_LOG_(INFO) << test_output;
     } else {
@@ -337,7 +326,7 @@ TEST(lmkd, check_for_oom) {
     std::stringstream kill_logs;
     int hit_count = 0;
     size_t pos = 0;
-    marker = StringPrintf(LMKD_KILL_MARKER_TEMPLATE, task_name.c_str());
+    marker = StrCat(LMKD_LOGCAT_MARKER, ": Kill '", task_name, "'");
 
     while (true) {
         if ((pos = logcat_out.find(marker, pos)) != std::string::npos) {

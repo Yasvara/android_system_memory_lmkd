@@ -59,15 +59,11 @@ static void set_process_group_and_prio(uid_t uid, pid_t pid,
     char proc_path[PATH_MAX];
     struct dirent* de;
 
-    if (!SetProcessProfilesCached(uid, pid, profiles)) {
-        ALOGW("Failed to set task profiles for the process (%d) being killed", pid);
-    }
-
     snprintf(proc_path, sizeof(proc_path), "/proc/%d/task", pid);
     if (!(d = opendir(proc_path))) {
         ALOGW("Failed to open %s; errno=%d: process pid(%d) might have died", proc_path, errno,
               pid);
-        return;
+        goto setProcessProfiles;
     }
 
     while ((de = readdir(d))) {
@@ -86,6 +82,11 @@ static void set_process_group_and_prio(uid_t uid, pid_t pid,
         }
     }
     closedir(d);
+
+setProcessProfiles:
+    if (!SetProcessProfilesCached(uid, pid, profiles)) {
+        ALOGW("Failed to set task profiles for the process (%d) being killed", pid);
+    }
 }
 
 void Reaper::victim_priority_setter() {

@@ -23,6 +23,9 @@ on property:sys.boot_completed=1 && property:lmkd.reinit=0
 on property:persist.device_config.lmkd_native.debug=*
     setprop lmkd.reinit ${sys.boot_completed:-0}
 
+on property:persist.device_config.lmkd_native.log_target_selection=*
+    setprop lmkd.reinit ${sys.boot_completed:-0}
+
 on property:persist.device_config.lmkd_native.kill_heaviest_task=*
     setprop lmkd.reinit ${sys.boot_completed:-0}
 

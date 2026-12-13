@@ -63,83 +63,6 @@ MemcgVersion memcg_version() {
 
 static bool enable_stats_log = property_get_bool("ro.lmk.log_stats", true);
 
-struct proc {
-    int pid;
-    char taskname[MAX_TASKNAME_LEN];
-    struct proc* pidhash_next;
-};
-
-#define PIDHASH_SZ 1024
-static struct proc** pidhash = NULL;
-#define pid_hashfn(x) ((((x) >> 8) ^ (x)) & (PIDHASH_SZ - 1))
-
-static struct proc* pid_lookup(int pid) {
-    struct proc* procp;
-
-    if (!pidhash) return NULL;
-
-    for (procp = pidhash[pid_hashfn(pid)]; procp && procp->pid != pid; procp = procp->pidhash_next)
-        ;
-
-    return procp;
-}
-
-static void memory_stat_parse_line(const char* line, struct memory_stat* mem_st) {
-    char key[MAX_TASKNAME_LEN + 1];
-    int64_t value;
-
-    if (sscanf(line, "%" STRINGIFY(MAX_TASKNAME_LEN) "s  %" SCNd64 "", key, &value) != 2) {
-        return;
-    }
-
-    if (strcmp(key, "total_") < 0) {
-        return;
-    }
-
-    if (memcg_version() == MemcgVersion::kV2) {
-        if (!strcmp(key, "pgfault"))
-            mem_st->pgfault = value;
-        else if (!strcmp(key, "pgmajfault"))
-            mem_st->pgmajfault = value;
-        else if (!strcmp(key, "file"))
-            mem_st->cache_in_bytes = value;
-        return;
-    }
-
-    if (!strcmp(key, "total_pgfault"))
-        mem_st->pgfault = value;
-    else if (!strcmp(key, "total_pgmajfault"))
-        mem_st->pgmajfault = value;
-    else if (!strcmp(key, "total_rss"))
-        mem_st->rss_in_bytes = value;
-    else if (!strcmp(key, "total_cache"))
-        mem_st->cache_in_bytes = value;
-    else if (!strcmp(key, "total_swap"))
-        mem_st->swap_in_bytes = value;
-}
-
-static int memory_stat_from_cgroup(struct memory_stat* mem_st, int pid, uid_t uid __unused) {
-    std::string path;
-    if (!CgroupGetAttributePathForTask("MemStats", pid, &path)) {
-        ALOGE("Querying MemStats path failed");
-        return -1;
-    }
-
-    FILE* fp = fopen(path.c_str(), "r");
-
-    if (fp == NULL) {
-        return -1;
-    }
-
-    char buf[LINE_MAX];
-    while (fgets(buf, LINE_MAX, fp) != NULL) {
-        memory_stat_parse_line(buf, mem_st);
-    }
-    fclose(fp);
-
-    return 0;
-}
-
 static int memory_stat_from_procfs(struct memory_stat* mem_st, int pid) {
     char path[PATH_MAX];
     char buffer[PROC_STAT_BUFFER_SIZE];
@@ -175,25 +98,13 @@ static int memory_stat_from_procfs(struct memory_stat* mem_st, int pid) {
     return 0;
 }
 
-struct memory_stat* stats_read_memory_stat(bool per_app_memcg, int pid, uid_t uid,
-                                           int64_t rss_bytes, int64_t anon_rss_bytes,
+struct memory_stat* stats_read_memory_stat(int pid, int64_t rss_bytes, int64_t anon_rss_bytes,
                                            int64_t dmabuf_rss_bytes, int64_t swap_bytes) {
     static struct memory_stat mem_st = {};
     if (!enable_stats_log) {
         return NULL;
     }
 
-    if (per_app_memcg) {
-        if (memory_stat_from_cgroup(&mem_st, pid, uid) == 0) {
-            if (memcg_version() == MemcgVersion::kV2) {
-                mem_st.rss_in_bytes = rss_bytes;
-                mem_st.anon_rss_in_bytes = anon_rss_bytes;
-                mem_st.dmabuf_rss_in_bytes = dmabuf_rss_bytes;
-                mem_st.swap_in_bytes = swap_bytes;
-            }
-            return &mem_st;
-        }
-    }
     if (memory_stat_from_procfs(&mem_st, pid) == 0) {
         mem_st.rss_in_bytes = rss_bytes;
         mem_st.anon_rss_in_bytes = anon_rss_bytes;
@@ -203,83 +114,6 @@ struct memory_stat* stats_read_memory_stat(bool per_app_memcg, int pid, uid_t ui
     }
 
     return NULL;
-}
-
-static void proc_insert(struct proc* procp) {
-    if (!pidhash) {
-        pidhash = static_cast<struct proc**>(calloc(PIDHASH_SZ, sizeof(*pidhash)));
-    }
-
-    int hval = pid_hashfn(procp->pid);
-    procp->pidhash_next = pidhash[hval];
-    pidhash[hval] = procp;
-}
-
-void stats_remove_taskname(int pid) {
-    if (!enable_stats_log || !pidhash) {
-        return;
-    }
-
-    int hval = pid_hashfn(pid);
-    struct proc* procp;
-    struct proc* prevp;
-
-    for (procp = pidhash[hval], prevp = NULL; procp && procp->pid != pid;
-         procp = procp->pidhash_next)
-        prevp = procp;
-
-    if (!procp)
-        return;
-
-    if (!prevp)
-        pidhash[hval] = procp->pidhash_next;
-    else
-        prevp->pidhash_next = procp->pidhash_next;
-
-    free(procp);
-}
-
-void stats_store_taskname(int pid, const char* taskname) {
-    if (!enable_stats_log || !taskname) {
-        return;
-    }
-
-    struct proc* procp = pid_lookup(pid);
-    if (procp != NULL) {
-        if (strcmp(procp->taskname, taskname) == 0) {
-            return;
-        }
-        stats_remove_taskname(pid);
-    }
-    procp = static_cast<struct proc*>(malloc(sizeof(struct proc)));
-    procp->pid = pid;
-    strncpy(procp->taskname, taskname, MAX_TASKNAME_LEN - 1);
-    procp->taskname[MAX_TASKNAME_LEN - 1] = '\0';
-    proc_insert(procp);
-}
-
-void stats_purge_tasknames() {
-    if (!enable_stats_log || !pidhash) {
-        return;
-    }
-
-    struct proc* procp;
-    struct proc* next;
-    int i;
-    for (i = 0; i < PIDHASH_SZ; i++) {
-        procp = pidhash[i];
-        while (procp) {
-            next = procp->pidhash_next;
-            free(procp);
-            procp = next;
-        }
-    }
-    memset(pidhash, 0, PIDHASH_SZ * sizeof(*pidhash));
-}
-
-const char* stats_get_task_name(int pid) {
-    struct proc* proc = pid_lookup(pid);
-    return proc ? proc->taskname : NULL;
 }
 
 /**
@@ -360,6 +194,8 @@ size_t lmkd_pack_set_kill_occurred(LMK_KILL_OCCURRED_PACKET packet,
         index = pack_int64(packet, index, -1);
         index = pack_int64(packet, index, -1);
         index = pack_int64(packet, index, -1);
+        index = pack_int64(packet, index, -1);
+        index = pack_int64(packet, index, -1);
     }
 
     index = pack_int32(packet, index, kill_stat->uid);
@@ -370,6 +206,7 @@ size_t lmkd_pack_set_kill_occurred(LMK_KILL_OCCURRED_PACKET packet,
     index = pack_int32(packet, index, (int)kill_stat->kill_reason);
     index = pack_int32(packet, index, kill_stat->thrashing);
     index = pack_int32(packet, index, kill_stat->max_thrashing);
+    index = pack_int32(packet, index, kill_stat->pid);
 
     index = pack_string(packet, index, kill_stat->taskname);
     return index;

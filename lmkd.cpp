@@ -15,11 +15,7 @@
  */
 
 #define LOG_TAG "lowmemorykiller"
-#define PERFD_LIB  "libqti-perfd-client_system.so"
-#define IOPD_LIB  "libqti-iopd-client_system.so"
 
-#include <dirent.h>
-#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -38,7 +34,6 @@
 #include <sys/sysinfo.h>
 #include <time.h>
 #include <unistd.h>
-#include <stddef.h>
 
 #include <algorithm>
 #include <array>
@@ -65,7 +60,6 @@
 #include <private/android_filesystem_config.h>
 #include <processgroup/processgroup.h>
 #include <psi/psi.h>
-#include <system/thread_defs.h>
 
 #include "reaper.h"
 #include "statslog.h"
@@ -81,26 +75,17 @@
 #define ZONEINFO_PATH "/proc/zoneinfo"
 #define MEMINFO_PATH "/proc/meminfo"
 #define VMSTAT_PATH "/proc/vmstat"
-#define LRUGEN_STATUS_PATH "/sys/kernel/mm/lru_gen/enabled"
 #define PROC_STATUS_TGID_FIELD "Tgid:"
-#define TRACE_MARKER_PATH "/sys/kernel/tracing/trace_marker"
 #define PROC_STATUS_RSS_FIELD "VmRSS:"
 #define PROC_STATUS_ANON_RSS_FIELD "RssAnon:"
 #define PROC_STATUS_SWAP_FIELD "VmSwap:"
-#define MAX_NR_ZONES 6
 #define NODE_STATS_MARKER "  per-node stats"
 
 #define PERCEPTIBLE_APP_ADJ 200
-#define VISIBLE_APP_ADJ 100
-#define PERCEPTIBLE_RECENT_FOREGROUND_APP_ADJ 50
 #define PREVIOUS_APP_ADJ 700
 
 /* Android Logger event logtags (see event.logtags) */
 #define KILLINFO_LOG_TAG 10195355
-
-/* gid containing AID_SYSTEM required */
-#define INKERNEL_MINFREE_PATH "/sys/module/lowmemorykiller/parameters/minfree"
-#define INKERNEL_ADJ_PATH "/sys/module/lowmemorykiller/parameters/adj"
 
 #define EIGHT_MEGA (1 << 23)
 
@@ -138,7 +123,6 @@
 
 #define FAIL_REPORT_RLIMIT_MS 1000
 
-#define PSI_PROC_TRAVERSE_DELAY_MS 200
 /*
  * System property defaults
  */
@@ -146,7 +130,7 @@
 #define DEF_LOW_SWAP 10
 /* ro.lmk.thrashing_limit property defaults */
 #define DEF_THRASHING_LOWRAM 30
-#define DEF_THRASHING 30
+#define DEF_THRASHING 100
 /* ro.lmk.thrashing_limit_critical property defaults */
 #define DEF_THRASHING_CRITICAL 300
 /* ro.lmk.thrashing_limit_decay property defaults */
@@ -157,8 +141,6 @@
 #define DEF_PARTIAL_STALL 70
 /* ro.lmk.psi_complete_stall_ms property defaults */
 #define DEF_COMPLETE_STALL 700
-/* ro.lmk.psi_scrit_complete_stall_ms property defaults */
-#define DEF_COMPLETE_STALL_SCRIT 800
 /* ro.lmk.direct_reclaim_threshold_ms property defaults */
 #define DEF_DIRECT_RECL_THRESH_MS 0
 /* ro.lmk.swap_compression_ratio property defaults */
@@ -168,31 +150,22 @@
 /* ro.lmk.lowmem_min_oom_score defaults */
 #define DEF_LOWMEM_MIN_SCORE (PREVIOUS_APP_ADJ + 1)
 
-#define PSI_CONT_EVENT_THRESH (4)
 #define LMKD_REINIT_PROP "lmkd.reinit"
 
 #define WATCHDOG_TIMEOUT_SEC 2
-
-#define NATIVE_PID_FD (-128)
-
-/* default to old in-kernel interface if no memory pressure events */
-static bool use_inkernel_interface = true;
-static bool has_inkernel_module;
 
 /* memory pressure levels */
 enum vmpressure_level {
     VMPRESS_LEVEL_LOW = 0,
     VMPRESS_LEVEL_MEDIUM,
     VMPRESS_LEVEL_CRITICAL,
-    VMPRESS_LEVEL_SUPER_CRITICAL,
     VMPRESS_LEVEL_COUNT
 };
 
 static const char *level_name[] = {
     "low",
     "medium",
-    "critical",
-    "super critical",
+    "critical"
 };
 
 struct {
@@ -210,7 +183,8 @@ static std::unique_ptr<android::bpf::memevents::MemEventListener> memevent_liste
 static struct timespec direct_reclaim_start_tm;
 static struct timespec kswapd_start_tm;
 
-static int mpevfd[VMPRESS_LEVEL_COUNT] = { -1, -1, -1, -1 };
+static int level_oomadj[VMPRESS_LEVEL_COUNT];
+static int mpevfd[VMPRESS_LEVEL_COUNT] = { -1, -1, -1 };
 static int last_kill_pid_or_fd = -1;
 static struct timespec last_kill_tm;
 enum vmpressure_level prev_level = VMPRESS_LEVEL_LOW;
@@ -219,9 +193,9 @@ static bool boot_completed_handled = false;
 static bool mem_event_update_zoneinfo_supported;
 
 /* lmkd configurable parameters */
-static bool is_userdebug_or_eng_build;
 static bool debug_process_killing;
-static float cache_percent;
+static bool log_target_selection;
+static bool enable_pressure_upgrade;
 static int64_t upgrade_pressure;
 static int64_t downgrade_pressure;
 static bool low_ram_device;
@@ -230,11 +204,9 @@ static unsigned long kill_timeout_ms;
 static int pressure_after_kill_min_score;
 static bool use_minfree_levels;
 static bool per_app_memcg;
-static bool enable_userspace_lmk;
 static int swap_free_low_percentage;
 static int psi_partial_stall_ms;
 static int psi_complete_stall_ms;
-static int psi_complete_stall_scrit_ms;
 static int psi_window_size_ms;
 static int thrashing_limit_pct;
 static int thrashing_limit_decay_pct;
@@ -242,15 +214,6 @@ static int thrashing_critical_pct;
 static int swap_util_max;
 static int64_t filecache_min_kb;
 static int64_t stall_limit_critical;
-static bool enable_preferred_apps =  false;
-static bool last_event_upgraded = false;
-static int count_upgraded_event;
-static long pa_update_timeout_ms = 60000; /* 1 min */
-static int kpoll_fd;
-static int psi_cont_event_thresh = PSI_CONT_EVENT_THRESH;
-static bool use_perf_api_for_pref_apps;
-/* PSI window related variables */
-static int psi_poll_period_scrit_ms = PSI_POLL_PERIOD_SHORT_MS;
 static bool delay_monitors_until_boot;
 static int direct_reclaim_threshold_ms;
 static int swap_compression_ratio;
@@ -261,51 +224,17 @@ static struct psi_threshold psi_thresholds[VMPRESS_LEVEL_COUNT] = {
     { PSI_SOME, 70 },    /* 70ms out of 1sec for partial stall */
     { PSI_SOME, 100 },   /* 100ms out of 1sec for partial stall */
     { PSI_FULL, 70 },    /* 70ms out of 1sec for complete stall */
-    { PSI_FULL, 80 },    /* 80ms out of 1sec for complete stall */
 };
-static int wmark_boost_factor = 1;
-static int wbf_step = 1, wbf_effective = 1;
 
 static uint64_t mp_event_count;
 
 static android_log_context ctx;
 static Reaper reaper;
 static int reaper_comm_fd[2];
-static int32_t MGLRU_status = 0;
-
-static bool force_consider_cache = false;
-
-// When true, the current kill pass must not kill foreground (top-critical) processes
-// even in the final PROTECT_NONE fallback. Set per-event based on kill_reason: PSI-driven
-// reasons (throttle / compaction / critical pressure) protect the foreground, while real
-// watermark breaches and the not-responding last resort are still allowed to kill it.
-// Reset at the start of every __mp_event_psi via PerEventKillStateGuard.
-static bool protect_foreground_this_kill = false;
-// Master switch for the "protect foreground until watermark" behavior above.
-static bool protect_fg_until_wmark = true;
-
-// RAII guard that clears the per-event kill state flags on both entry and exit of
-// __mp_event_psi, so a flag set during one pressure event never leaks into the next
-// regardless of which return path the function takes.
-struct PerEventKillStateGuard {
-    PerEventKillStateGuard() {
-        force_consider_cache = false;
-        protect_foreground_this_kill = false;
-    }
-    ~PerEventKillStateGuard() {
-        force_consider_cache = false;
-        protect_foreground_this_kill = false;
-    }
-};
-
-static bool lazy_kill_weight_proc_enabled = false;
-static bool use_harden_limit = false;
-static int total_available_threshold_kb = 800 * 1024;
 
 enum polling_update {
     POLLING_DO_NOT_CHANGE,
     POLLING_START,
-    POLLING_CRIT_UPGRADE,
     POLLING_PAUSE,
     POLLING_RESUME,
 };
@@ -351,10 +280,10 @@ static struct event_handler_info vmpressure_hinfo[VMPRESS_LEVEL_COUNT];
 
 /*
  * 1 ctrl listen socket, 3 ctrl data socket, 3 memory pressure levels,
- * 1 lmk events + 1 fd to wait for process death + 1 fd to receive kill failure notifications
- * + 1 fd to receive memevent_listener notifications
+ * 1 fd to wait for process death + 1 fd to receive kill failure notifications + 1 fd to receive
+ * memevent_listener notifications
  */
-#define MAX_EPOLL_EVENTS (1 + MAX_DATA_CONN + VMPRESS_LEVEL_COUNT + 1 + 1 + 1 + 1)
+#define MAX_EPOLL_EVENTS (1 + MAX_DATA_CONN + VMPRESS_LEVEL_COUNT + 1 + 1 + 1)
 static int epollfd;
 static int maxevents;
 
@@ -375,8 +304,6 @@ enum zoneinfo_zone_field {
     ZI_ZONE_HIGH,
     ZI_ZONE_PRESENT,
     ZI_ZONE_NR_FREE_CMA,
-    ZI_ZONE_NR_INACTIVE_FILE,
-    ZI_ZONE_NR_ACTIVE_FILE,
     ZI_ZONE_FIELD_COUNT
 };
 
@@ -387,8 +314,6 @@ static const char* const zoneinfo_zone_field_names[ZI_ZONE_FIELD_COUNT] = {
     "high",
     "present",
     "nr_free_cma",
-    "nr_zone_inactive_file",
-    "nr_zone_active_file",
 };
 
 /* zoneinfo per-zone special fields */
@@ -414,8 +339,6 @@ union zoneinfo_zone_fields {
         int64_t high;
         int64_t present;
         int64_t nr_free_cma;
-        int64_t nr_zone_inactive_file;
-        int64_t nr_zone_active_file;
     } field;
     int64_t arr[ZI_ZONE_FIELD_COUNT];
 };
@@ -424,7 +347,6 @@ struct zoneinfo_zone {
     union zoneinfo_zone_fields fields;
     int64_t protection[MAX_NR_ZONES];
     int64_t max_protection;
-    char name[LINE_MAX];
 };
 
 /* zoneinfo per-node fields */
@@ -538,6 +460,7 @@ union meminfo {
         int64_t cma_free;
         int64_t dirty;
         /* fields below are calculated rather than read from the file */
+        int64_t nr_file_pages;
         int64_t total_gpu_kb;
         int64_t easy_available;
     } field;
@@ -551,22 +474,12 @@ enum vmstat_field {
     VS_ACTIVE_FILE,
     VS_WORKINGSET_REFAULT,
     VS_WORKINGSET_REFAULT_FILE,
-    VS_PGREFILL,
     VS_PGSCAN_KSWAPD,
     VS_PGSCAN_DIRECT,
     VS_PGSCAN_DIRECT_THROTTLE,
-    VS_PGSKIP_FIRST_ZONE,
-    VS_PGSKIP_DMA = VS_PGSKIP_FIRST_ZONE,
-    VS_PGSKIP_DMA32,
-    VS_PGSKIP_NORMAL,
-    VS_PGSKIP_HIGH,
-    VS_PGSKIP_MOVABLE,
-    VS_PGSKIP_LAST_ZONE = VS_PGSKIP_MOVABLE,
-    VS_COMPACT_STALL,
+    VS_PGREFILL,
     VS_FIELD_COUNT
 };
-
-#define PGSKIP_IDX(x) (x - VS_PGSKIP_FIRST_ZONE)
 
 static const char* const vmstat_field_names[VS_FIELD_COUNT] = {
     "nr_free_pages",
@@ -574,16 +487,10 @@ static const char* const vmstat_field_names[VS_FIELD_COUNT] = {
     "nr_active_file",
     "workingset_refault",
     "workingset_refault_file",
-    "pgrefill",
     "pgscan_kswapd",
     "pgscan_direct",
     "pgscan_direct_throttle",
-    "pgskip_dma",
-    "pgskip_dma32",
-    "pgskip_normal",
-    "pgskip_high",
-    "pgskip_movable",
-    "compact_stall",
+    "pgrefill",
 };
 
 union vmstat {
@@ -593,16 +500,10 @@ union vmstat {
         int64_t nr_active_file;
         int64_t workingset_refault;
         int64_t workingset_refault_file;
-        int64_t pgrefill;
         int64_t pgscan_kswapd;
         int64_t pgscan_direct;
         int64_t pgscan_direct_throttle;
-        int64_t pgskip_dma;
-        int64_t pgskip_dma32;
-        int64_t pgskip_normal;
-        int64_t pgskip_high;
-        int64_t pgskip_movable;
-        int64_t compact_stall;
+        int64_t pgrefill;
     } field;
     int64_t arr[VS_FIELD_COUNT];
 };
@@ -613,41 +514,20 @@ enum field_match_result {
     PARSE_SUCCESS
 };
 
-struct watermark_info {
-    char name[LINE_MAX];
-    int free;
-    int high;
-    int cma;
-    int present;
-    int lowmem_reserve[MAX_NR_ZONES];
-    int inactive_anon;
-    int active_anon;
-    int inactive_file;
-    int active_file;
-};
-
 struct adjslot_list {
     struct adjslot_list *next;
     struct adjslot_list *prev;
 };
 
-struct weightslot_list {
-    struct weightslot_list *next;
-    struct weightslot_list *prev;
-};
-
 struct proc {
     struct adjslot_list asl;
-    struct weightslot_list wsl;
     int pid;
     int pidfd;
     CgroupFD cgroupfd;
     uid_t uid;
     int oomadj;
-    enum proc_type ptype;
     pid_t reg_pid; /* PID of the process that registered this record */
     bool valid;
-    int weight;
     struct proc *pidhash_next;
 };
 
@@ -655,19 +535,6 @@ struct reread_data {
     const char* const filename;
     int fd;
 };
-
-typedef struct {
-     char value[PROPERTY_VALUE_MAX];
-} PropVal;
-
-
-#define PREFERRED_OUT_LENGTH 12288
-#define PAPP_OPCODE 10
-#define PAPP_PERF_TRIGGER 0x00001607
-
-char *preferred_apps;
-void (*perf_ux_engine_trigger)(int, char *) = NULL;
-const char * (*perf_sync_request)(int) = NULL;
 
 #define PIDHASH_SZ 1024
 static struct proc *pidhash[PIDHASH_SZ];
@@ -682,13 +549,6 @@ static std::shared_mutex adjslot_list_lock;
 // adjslot_list_lock. Readers from non-main threads should hold adjslot_list_lock shared lock.
 static struct adjslot_list procadjslot_list[ADJTOSLOT_COUNT];
 
-#define DEFAULT_PROC_WEIGHT   -1
-#define WEIGHT_TO_SLOT_COUNT   3
-static struct weightslot_list procweightslot_list[WEIGHT_TO_SLOT_COUNT];
-
-#define container_of(ptr, type, member) \
-    ((type *)((char *)(ptr) - offsetof(type, member)))
-
 #define MAX_DISTINCT_OOM_ADJ 64
 #define KILLCNT_INVALID_IDX 0xFF
 /*
@@ -701,19 +561,8 @@ static uint16_t killcnt[MAX_DISTINCT_OOM_ADJ];
 static int killcnt_free_idx = 0;
 static uint32_t killcnt_total = 0;
 
-/*
- * Initialize this as we decide the window size based on ram size for
- * lowram targets on old strategy.
- */
-static long page_k = -1;
-
-static void init_PreferredApps();
-static void update_perf_props();
-static void create_handle_for_perf();
-static void create_handle_for_iop();
-static void close_handle_for_perf_iop();
-static void * handle_iopd = NULL;
-static void * handle_perfd = NULL;
+static int pagesize;
+static long page_k; /* page size in kB */
 
 static bool update_props();
 static bool init_monitors();
@@ -790,7 +639,7 @@ static ssize_t read_all(int fd, char *buf, size_t max_len)
  */
 static char *reread_file(struct reread_data *data) {
     /* start with page-size buffer and increase if needed */
-    static ssize_t buf_size = getpagesize();
+    static ssize_t buf_size = pagesize;
     static char *new_buf, *buf = NULL;
     ssize_t size;
 
@@ -970,77 +819,6 @@ static void stats_write_lmk_kill_occurred(struct kill_stat *kill_st,
 
 }
 
-static void stats_write_lmk_kill_occurred_pid(int pid, struct kill_stat *kill_st,
-                                              struct memory_stat *mem_st) {
-    kill_st->taskname = stats_get_task_name(pid);
-    if (kill_st->taskname != NULL) {
-        stats_write_lmk_kill_occurred(kill_st, mem_st);
-    }
-}
-
-static void poll_kernel(int poll_fd) {
-    if (poll_fd == -1) {
-        // not waiting
-        return;
-    }
-
-    while (1) {
-        char rd_buf[256];
-        int bytes_read = TEMP_FAILURE_RETRY(pread(poll_fd, (void*)rd_buf, sizeof(rd_buf) - 1, 0));
-        if (bytes_read <= 0) break;
-        rd_buf[bytes_read] = '\0';
-
-        int64_t pid;
-        int64_t uid;
-        int64_t group_leader_pid;
-        int64_t rss_in_pages;
-        struct memory_stat mem_st = {};
-        int16_t oom_score_adj;
-        int16_t min_score_adj;
-        int64_t starttime;
-        char* taskname = 0;
-        int64_t rss_kb;
-
-        int fields_read =
-                sscanf(rd_buf,
-                       "%" SCNd64 " %" SCNd64 " %" SCNd64 " %" SCNd64 " %" SCNd64 " %" SCNd64
-                       " %" SCNd16 " %" SCNd16 " %" SCNd64 "\n%m[^\n]",
-                       &pid, &uid, &group_leader_pid, &mem_st.pgfault, &mem_st.pgmajfault,
-                       &rss_in_pages, &oom_score_adj, &min_score_adj, &starttime, &taskname);
-
-        /* only the death of the group leader process is logged */
-        if (fields_read == 10 && group_leader_pid == pid) {
-            mem_st.rss_in_bytes = rss_in_pages * getpagesize();
-            rss_kb = mem_st.rss_in_bytes >> 10;
-            ctrl_data_write_lmk_kill_occurred((pid_t)pid, (uid_t)uid, rss_kb);
-            mem_st.process_start_time_ns = starttime * (NS_PER_SEC / sysconf(_SC_CLK_TCK));
-
-            struct kill_stat kill_st = {
-                .uid = static_cast<int32_t>(uid),
-                .kill_reason = NONE,
-                .oom_score = oom_score_adj,
-                .min_oom_score = min_score_adj,
-                .free_mem_kb = 0,
-                .free_swap_kb = 0,
-            };
-            stats_write_lmk_kill_occurred_pid(pid, &kill_st, &mem_st);
-        }
-
-        free(taskname);
-    }
-}
-
-static bool init_poll_kernel() {
-    kpoll_fd = TEMP_FAILURE_RETRY(open("/proc/lowmemorykiller", O_RDONLY | O_NONBLOCK | O_CLOEXEC));
-
-    if (kpoll_fd < 0) {
-        ALOGE("kernel lmk event file could not be opened; errno=%d", errno);
-        return false;
-    }
-
-    return true;
-}
-
 static struct proc *pid_lookup(int pid) {
     struct proc *procp;
 
@@ -1074,70 +852,10 @@ static struct adjslot_list *adjslot_tail(struct adjslot_list *head) {
     return asl == head ? NULL : asl;
 }
 
-static void weightslot_insert(struct weightslot_list *head, struct weightslot_list *new_element)
-{
-    struct proc *new_proc = container_of(new_element, struct proc, wsl);
-    struct weightslot_list *curr = head->next;
-
-    /* Insert in sorted order by oomadj (ascending: smallest to largest) */
-    while (curr != head) {
-        struct proc *curr_proc = container_of(curr, struct proc, wsl);
-        if (new_proc->oomadj < curr_proc->oomadj) {
-            /* Found the insertion point */
-            break;
-        }
-        curr = curr->next;
-    }
-
-    /* Insert before curr */
-    new_element->next = curr;
-    new_element->prev = curr->prev;
-    curr->prev->next = new_element;
-    curr->prev = new_element;
-}
-
-static void weightslot_remove(struct weightslot_list *old)
-{
-    if (!old || !old->prev || !old->next) {
-        return;
-    }
-
-    struct weightslot_list *prev = old->prev;
-    struct weightslot_list *next = old->next;
-    next->prev = prev;
-    prev->next = next;
-}
-
-static struct weightslot_list *weightslot_tail(struct weightslot_list *head) {
-    struct weightslot_list *wsl = head->prev;
-
-    return wsl == head ? NULL : wsl;
-}
-
-static struct proc *proc_weight_tail(int weight) {
-    if (weight < 0 || weight >= WEIGHT_TO_SLOT_COUNT) {
-        return NULL;
-    }
-
-    struct weightslot_list *wsl = weightslot_tail(&procweightslot_list[weight]);
-    return wsl ? container_of(wsl, struct proc, wsl) : NULL;
-}
-
 // Should be modified only from the main thread.
 static void proc_slot(struct proc *procp) {
     int adjslot = ADJTOSLOT(procp->oomadj);
     std::scoped_lock lock(adjslot_list_lock);
-
-    if (lazy_kill_weight_proc_enabled) {
-        int weight = procp->weight;
-        bool non_weight_proc = (weight == DEFAULT_PROC_WEIGHT) ||
-            (weight >= WEIGHT_TO_SLOT_COUNT);
-
-        if (!non_weight_proc) {
-            weightslot_insert(&procweightslot_list[weight], &procp->wsl);
-            return;
-        }
-    }
 
     adjslot_insert(&procadjslot_list[adjslot], &procp->asl);
 }
@@ -1146,32 +864,8 @@ static void proc_slot(struct proc *procp) {
 static void proc_unslot(struct proc *procp) {
     std::scoped_lock lock(adjslot_list_lock);
 
-    if (lazy_kill_weight_proc_enabled) {
-        int weight = procp->weight;
-        bool non_weight_proc = (weight == DEFAULT_PROC_WEIGHT) ||
-            (weight >= WEIGHT_TO_SLOT_COUNT);
-
-        if (!non_weight_proc) {
-            weightslot_remove(&procp->wsl);
-            return;
-        }
-    }
-
     adjslot_remove(&procp->asl);
 }
-
-static void move_weight_to_adj_slot() {
-    ALOGE("Move Weight slot proc to Adj slot");
-
-    for (int i = 0; i < WEIGHT_TO_SLOT_COUNT; i++) {
-        struct proc *procp;
-        while ((procp = proc_weight_tail(i))) {
-            weightslot_remove(&procp->wsl);
-            proc_slot(procp);
-        }
-    }
-}
-
 
 static void proc_insert(struct proc *procp) {
     int hval = pid_hashfn(procp->pid);
@@ -1207,14 +901,8 @@ static int pid_remove(int pid) {
     if (procp->pidfd >= 0 && procp->pidfd != last_kill_pid_or_fd) {
         close(procp->pidfd);
     }
-
-    if (procp->pidfd != NATIVE_PID_FD) {
-        close(procp->cgroupfd);
-        delete procp;
-    } else {
-        memset(procp, 0, sizeof(struct proc));
-    }
-
+    close(procp->cgroupfd);
+    delete procp;
     return 0;
 }
 
@@ -1263,7 +951,7 @@ static inline long get_time_diff_ms(struct timespec *from,
 
 /* Reads /proc/pid/status into buf. */
 static bool read_proc_status(int pid, char *buf, size_t buf_sz) {
-    static char path[PROCFS_PATH_MAX];
+    char path[PROCFS_PATH_MAX];
     int fd;
     ssize_t size;
 
@@ -1303,111 +991,34 @@ static bool parse_status_tag(char *buf, const char *tag, int64_t *out) {
     return parse_int64(pos, out);
 }
 
-static long proc_get_rss(int pid) {
-    static char path[PROCFS_PATH_MAX];
-    static char line[LINE_MAX];
+static int proc_get_size(int pid) {
+    char path[PROCFS_PATH_MAX];
+    char line[LINE_MAX];
     int fd;
-    long rss = 0;
-    long total;
+    int rss = 0;
+    int total;
     ssize_t ret;
 
     /* gid containing AID_READPROC required */
     snprintf(path, PROCFS_PATH_MAX, "/proc/%d/statm", pid);
     fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd == -1) {
+    if (fd == -1)
         return -1;
-    }
 
     ret = read_all(fd, line, sizeof(line) - 1);
     if (ret < 0) {
         close(fd);
         return -1;
     }
+    line[ret] = '\0';
 
-    sscanf(line, "%ld %ld ", &total, &rss);
+    sscanf(line, "%d %d ", &total, &rss);
     close(fd);
     return rss;
 }
 
-static bool parse_vmswap(char *buf, long *data) {
-
-    if (sscanf(buf, "VmSwap: %ld", data) == 1) {
-        return 1;
-    }
-
-    return 0;
-}
-
-static long proc_get_swap(int pid) {
-    static char buf[BUF_MAX] = {0, };
-    static char path[PATH_MAX] = {0, };
-    ssize_t ret;
-    char *c, *save_ptr;
-    int fd;
-    long data;
-
-    snprintf(path, PATH_MAX, "/proc/%d/status", pid);
-    fd = open(path,  O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        return 0;
-    }
-
-    ret = read_all(fd, buf, sizeof(buf) - 1);
-    if (ret < 0) {
-        ALOGE("unable to read Vm status");
-        data = 0;
-        goto out;
-    }
-
-    for(c = strtok_r(buf, "\n", &save_ptr); c;
-        c = strtok_r(NULL, "\n", &save_ptr)) {
-        if (parse_vmswap(c, &data)){
-            goto out;
-        }
-    }
-
-    ALOGE("Couldn't get Swap info. Is it kthread?");
-    data = 0;
-out:
-    close(fd);
-    /* Vmswap is in Kb. Convert to page size. */
-    return (data >> 2);
-}
-
-static long proc_get_size(int pid)
-{
-    long size;
-
-    return (size = proc_get_rss(pid)) ? size : proc_get_swap(pid);
-}
-
-static long proc_get_vm(int pid) {
-    static char path[PATH_MAX];
-    static char line[LINE_MAX];
-    int fd;
-    long total;
-    ssize_t ret;
-
-    /* gid containing AID_READPROC required */
-    snprintf(path, PATH_MAX, "/proc/%d/statm", pid);
-    fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd == -1) {
-        return -1;
-    }
-
-    ret = read_all(fd, line, sizeof(line) - 1);
-    if (ret < 0) {
-        close(fd);
-        return -1;
-    }
-
-    sscanf(line, "%ld", &total);
-    close(fd);
-    return total;
-}
-
 static char *proc_get_name(int pid, char *buf, size_t buf_size) {
-    static char path[PROCFS_PATH_MAX];
+    char path[PROCFS_PATH_MAX];
     int fd;
     char *cp;
     ssize_t ret;
@@ -1454,38 +1065,6 @@ static bool read_proc_dmabuf_stat(const char *filename, int pid, char *buf, size
     buf[size] = 0;
 
     return parse_int64(buf, dmabuf_rss_bytes);
-}
-
-static bool proc_is_top_app(int pid) {
-    static char path[PATH_MAX];
-    static char buf[LINE_MAX];
-    int fd;
-    ssize_t ret;
-
-    /* Check if process is in top-app cpuset (foreground application) */
-    snprintf(path, sizeof(path), "/proc/%d/cgroup", pid);
-    fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        return false;
-    }
-
-    ret = read_all(fd, buf, sizeof(buf) - 1);
-    close(fd);
-    if (ret <= 0) {
-        return false;
-    }
-    buf[ret] = '\0';
-
-    /* Check if the process is in top-app cpuset
-     * The cgroup file contains lines like:
-     * 1:cpuset:/top-app
-     * We need to check if "top-app" is present in the cpuset controller
-     */
-    if (strstr(buf, "top-app") != NULL) {
-        return true;
-    }
-
-    return false;
 }
 
 static void register_oom_adj_proc(const struct lmk_procprio& proc, struct ucred* cred) {
@@ -1573,8 +1152,6 @@ static void register_oom_adj_proc(const struct lmk_procprio& proc, struct ucred*
         procp->reg_pid = cred->pid;
         procp->oomadj = oom_adj_score;
         procp->valid = true;
-        procp->weight = proc.weight;
-        procp->ptype = proc.ptype;
         proc_insert(procp);
     } else {
         if (!claim_record(procp, cred->pid)) {
@@ -1587,8 +1164,6 @@ static void register_oom_adj_proc(const struct lmk_procprio& proc, struct ucred*
         }
         proc_unslot(procp);
         procp->oomadj = oom_adj_score;
-        procp->weight = proc.weight;
-        procp->ptype = proc.ptype;
         proc_slot(procp);
     }
 }
@@ -1597,8 +1172,7 @@ static void apply_proc_prio(const struct lmk_procprio& params, struct ucred* cre
     char path[PROCFS_PATH_MAX];
     char val[20];
     int64_t tgid;
-    char buf[BUF_MAX];
-    struct lmk_procprio sanitized_params = params;
+    char buf[pagesize];
 
     if (params.oomadj < OOM_SCORE_ADJ_MIN || params.oomadj > OOM_SCORE_ADJ_MAX) {
         ALOGE("Invalid PROCPRIO oomadj argument %d", params.oomadj);
@@ -1606,12 +1180,8 @@ static void apply_proc_prio(const struct lmk_procprio& params, struct ucred* cre
     }
 
     if (params.ptype < PROC_TYPE_FIRST || params.ptype >= PROC_TYPE_COUNT) {
-        // Do not drop the whole update (oom_score_adj is set below) just because of an
-        // unrecognized process type, e.g. when framework and lmkd are temporarily out of
-        // sync on the enum. Fall back to PROC_TYPE_APP instead.
-        ALOGE("Invalid PROCPRIO process type argument %d, falling back to PROC_TYPE_APP",
-              params.ptype);
-        sanitized_params.ptype = PROC_TYPE_APP;
+        ALOGE("Invalid PROCPRIO process type argument %d", params.ptype);
+        return;
     }
 
     /* Check if registered process is a thread group leader */
@@ -1636,25 +1206,15 @@ static void apply_proc_prio(const struct lmk_procprio& params, struct ucred* cre
             /* If this file does not exist the process is dead. */
             return;
         }
-
-        if (use_inkernel_interface) {
-            stats_store_taskname(params.pid, proc_get_name(params.pid, path, sizeof(path)));
-            return;
-        }
     }
 
-    register_oom_adj_proc(sanitized_params, cred);
+    register_oom_adj_proc(params, cred);
 }
 
 static void cmd_procprio(LMKD_CTRL_PACKET packet, int field_count, struct ucred* cred) {
     struct lmk_procprio proc_prio;
 
-    if (lazy_kill_weight_proc_enabled) {
-        lmkd_pack_get_procprio_ext(packet, field_count, &proc_prio);
-    } else {
-        lmkd_pack_get_procprio(packet, field_count, &proc_prio);
-    }
-
+    lmkd_pack_get_procprio(packet, field_count, &proc_prio);
     apply_proc_prio(proc_prio, cred);
 }
 
@@ -1663,19 +1223,6 @@ static void cmd_procremove(LMKD_CTRL_PACKET packet, struct ucred *cred) {
     struct proc *procp;
 
     lmkd_pack_get_procremove(packet, &params);
-
-    if (use_inkernel_interface) {
-        /*
-         * Perform an extra check before the pid is removed, after which it
-         * will be impossible for poll_kernel to get the taskname. poll_kernel()
-         * is potentially a long-running blocking function; however this method
-         * handles AMS requests but does not block AMS.
-         */
-        poll_kernel(kpoll_fd);
-
-        stats_remove_taskname(params.pid);
-        return;
-    }
 
     procp = pid_lookup(params.pid);
     if (!procp) {
@@ -1702,11 +1249,6 @@ static void cmd_procpurge(struct ucred *cred) {
     int i;
     struct proc *procp;
     struct proc *next;
-
-    if (use_inkernel_interface) {
-        stats_purge_tasknames();
-        return;
-    }
 
     for (i = 0; i < PIDHASH_SZ; i++) {
         procp = pidhash[i];
@@ -1779,11 +1321,6 @@ static int get_killcnt(int min_oomadj, int max_oomadj) {
 static int cmd_getkillcnt(LMKD_CTRL_PACKET packet) {
     struct lmk_getkillcnt params;
 
-    if (use_inkernel_interface) {
-        /* kernel driver does not expose this information */
-        return 0;
-    }
-
     lmkd_pack_get_getkillcnt(packet, &params);
 
     return get_killcnt(params.min_oomadj, params.max_oomadj);
@@ -1838,43 +1375,12 @@ static void cmd_target(int ntargets, LMKD_CTRL_PACKET packet) {
     /* Override the last extra comma */
     pstr[-1] = '\0';
     property_set("sys.lmk.minfree_levels", minfree_str);
-
-    if (has_inkernel_module) {
-        char minfreestr[128];
-        char killpriostr[128];
-
-        minfreestr[0] = '\0';
-        killpriostr[0] = '\0';
-
-        for (i = 0; i < lowmem_targets_size; i++) {
-            char val[40];
-
-            if (i) {
-                strlcat(minfreestr, ",", sizeof(minfreestr));
-                strlcat(killpriostr, ",", sizeof(killpriostr));
-            }
-
-            snprintf(val, sizeof(val), "%d", use_inkernel_interface ? lowmem_minfree[i] : 0);
-            strlcat(minfreestr, val, sizeof(minfreestr));
-            snprintf(val, sizeof(val), "%d", use_inkernel_interface ? lowmem_adj[i] : 0);
-            strlcat(killpriostr, val, sizeof(killpriostr));
-        }
-
-        writefilestring(INKERNEL_MINFREE_PATH, minfreestr, true);
-        writefilestring(INKERNEL_ADJ_PATH, killpriostr, true);
-    }
 }
 
 static void cmd_procs_prio(LMKD_CTRL_PACKET packet, const int field_count, struct ucred* cred) {
     struct lmk_procs_prio params;
-    int procs_count;
 
-    if (lazy_kill_weight_proc_enabled) {
-        procs_count = lmkd_pack_get_procs_prio_ext(packet, &params, field_count);
-    } else {
-        procs_count = lmkd_pack_get_procs_prio(packet, &params, field_count);
-    }
-
+    const int procs_count = lmkd_pack_get_procs_prio(packet, &params, field_count);
     if (procs_count < 0) {
         ALOGE("LMK_PROCS_PRIO received invalid packet format");
         return;
@@ -1919,13 +1425,8 @@ static void ctrl_command_handler(int dsock_idx) {
         break;
     case LMK_PROCPRIO:
         /* process type field is optional for backward compatibility */
-        if (lazy_kill_weight_proc_enabled) {
-            if (nargs < 4 || nargs > 6)
-                goto wronglen;
-        } else {
-            if (nargs < 3 || nargs > 5)
-                goto wronglen;
-        }
+        if (nargs < 3 || nargs > 5)
+            goto wronglen;
         cmd_procprio(packet, nargs, &cred);
         break;
     case LMK_PROCREMOVE:
@@ -1960,7 +1461,7 @@ static void ctrl_command_handler(int dsock_idx) {
             goto wronglen;
         result = -1;
         if (update_props()) {
-            if (!use_inkernel_interface && monitors_initialized) {
+            if (monitors_initialized) {
                 /* Reinitialize monitors to apply new settings */
                 destroy_monitors();
                 if (init_monitors()) {
@@ -2032,19 +1533,6 @@ static void ctrl_command_handler(int dsock_idx) {
         break;
     case LMK_PROCS_PRIO:
         cmd_procs_prio(packet, nargs, &cred);
-        break;
-    case LMK_UPDATE_LAZY_KILL_FLAG:
-        if (nargs != 1)
-            goto wronglen;
-
-        if (ntohl(packet[1]) == 1) {
-            lazy_kill_weight_proc_enabled = true;
-            ALOGE("lazy_kill_weight_proc enabled");
-        } else if (ntohl(packet[1]) == 0) {
-            lazy_kill_weight_proc_enabled = false;
-            ALOGE("lazy_kill_weight_proc disabled");
-            move_weight_to_adj_slot();
-        }
         break;
     default:
         ALOGE("Received unknown command code %d", cmd);
@@ -2198,7 +1686,7 @@ static int zoneinfo_parse_zone(char **buf, struct zoneinfo_zone *zone) {
     return false;
 }
 
-static int zoneinfo_parse_node(char **buf, struct zoneinfo_node *node, char *name) {
+static int zoneinfo_parse_node(char **buf, struct zoneinfo_node *node) {
     int fields_to_match = ZI_NODE_FIELD_COUNT;
 
     for (char *line = strtok_r(NULL, "\n", buf); line;
@@ -2208,19 +1696,7 @@ static int zoneinfo_parse_node(char **buf, struct zoneinfo_node *node, char *nam
         char *save_ptr;
         int64_t val;
         int field_idx;
-        char zone_name[LINE_MAX + 1];
         enum field_match_result match_res;
-
-        /*
-         * Empty zones would not have per-zone stats, so we might come across a
-         * new zone next. Update zone_name and continue parsing.
-         */
-        if (sscanf(line, "Node %d, zone %" STRINGIFY(LINE_MAX) "s", &node->id, zone_name) == 2) {
-            ALOGE("%s per-node stats not found in zone %s; moving to next zone", __func__, name);
-
-            /* update zone name to be used in struct zoneinfo_zone.name */
-            strlcpy(name, zone_name, LINE_MAX);
-        }
 
         cp = strtok_r(line, " ", &save_ptr);
         if (!cp) {
@@ -2294,7 +1770,7 @@ static int zoneinfo_parse(struct zoneinfo *zi) {
                 node = &zi->nodes[node_idx];
                 node->id = node_id;
                 zone_idx = 0;
-                if (!zoneinfo_parse_node(&save_ptr, node, zone_name)) {
+                if (!zoneinfo_parse_node(&save_ptr, node)) {
                     ALOGE("%s parse error", file_data.filename);
                     return -1;
                 }
@@ -2306,7 +1782,6 @@ static int zoneinfo_parse(struct zoneinfo *zi) {
                 ALOGE("%s parse error", file_data.filename);
                 return -1;
             }
-            strlcpy(node->zones[zone_idx].name, zone_name, LINE_MAX);
         }
     }
     if (!node) {
@@ -2393,6 +1868,8 @@ static int meminfo_parse(union meminfo *mi) {
             return -1;
         }
     }
+    mi->field.nr_file_pages = mi->field.cached + mi->field.swap_cached +
+        mi->field.buffers;
     mi->field.total_gpu_kb = read_gpu_total_kb();
 
     mi->field.easy_available = mi->field.nr_free_pages;
@@ -2463,17 +1940,9 @@ static int vmstat_parse(union vmstat *vs) {
     char *buf;
     char *save_ptr;
     char *line;
-    int i;
 
     memset(vs, 0, sizeof(union vmstat));
 
-    /*
-     * Per-zone related info need not present. Prefill them.
-     * If exist, they can be overridden. This change helps
-     * us to check which all zone info we can look into.
-     */
-    for (i = VS_PGSKIP_FIRST_ZONE; i <= VS_PGSKIP_LAST_ZONE; i++)
-        vs->arr[i] = -EINVAL;
     if ((buf = reread_file(&file_data)) == NULL) {
         return -1;
     }
@@ -2663,192 +2132,10 @@ static void killinfo_log(struct proc* procp, int min_oom_score, int rss_kb,
     android_log_reset(ctx);
 }
 
-/*
- * no strtok_r since that modifies buffer and we want to use multiline sscanf
- */
-static char *nextln(char *buf)
-{
-    char *x;
-
-    x = static_cast<char*>(memchr(buf, '\n', strlen(buf)));
-    if (!x) {
-        return buf + strlen(buf);
-    }
-    return x + 1;
-}
-
-static int parse_one_zone_watermark(char *buf, struct watermark_info *w)
-{
-    char *start = buf;
-    int nargs;
-    int ret = 0;
-
-    while (*buf) {
-        nargs = sscanf(buf, "Node %*u, zone %" STRINGIFY(LINE_MAX) "s", w->name);
-        buf = nextln(buf);
-        if (nargs == 1) {
-            break;
-        }
-    }
-
-    while(*buf) {
-        nargs = sscanf(buf,
-                    " pages free %d"
-                    " min %*d"
-                    " low %*d"
-                    " high %d"
-                    " spanned %*d"
-                    " present %d"
-                    " managed %*d",
-                    &w->free, &w->high, &w->present);
-        buf = nextln(buf);
-        if (nargs == 3) {
-            break;
-        }
-    }
-
-    while(*buf) {
-        nargs = sscanf(buf,
-                    " protection: (%d, %d, %d, %d, %d, %d)",
-                    &w->lowmem_reserve[0], &w->lowmem_reserve[1],
-                    &w->lowmem_reserve[2], &w->lowmem_reserve[3],
-                    &w->lowmem_reserve[4], &w->lowmem_reserve[5]);
-        buf = nextln(buf);
-        if (nargs >= 1) {
-            break;
-        }
-    }
-
-    /* This is an empty zone. there won't be any further fields.
-       So skip the rest of the items in Zone*/
-    if (w->present == 0) {
-        ret = buf - start;
-        return ret;
-    }
-
-    while(*buf) {
-        nargs = sscanf(buf,
-                    " nr_zone_inactive_anon %d"
-                    " nr_zone_active_anon %d"
-                    " nr_zone_inactive_file %d"
-                    " nr_zone_active_file %d",
-                    &w->inactive_anon, &w->active_anon,
-                    &w->inactive_file, &w->active_file);
-        buf = nextln(buf);
-        if (nargs == 4) {
-            break;
-        }
-    }
-
-    while (*buf) {
-        nargs = sscanf(buf, " nr_free_cma %u", &w->cma);
-        buf = nextln(buf);
-        if (nargs == 1) {
-            ret = buf - start;
-            break;
-        }
-    }
-
-    return ret;
-}
-
-static void trace_log(const char *fmt, ...)
-{
-    char buf[BUF_MAX];
-    va_list ap;
-    static int fd = -1;
-    ssize_t len, ret;
-
-    if (fd < 0) {
-        fd = open(TRACE_MARKER_PATH, O_WRONLY | O_CLOEXEC);
-        if (fd < 0) {
-            ALOGE("Error opening " TRACE_MARKER_PATH "; errno=%d",
-                errno);
-            return;
-        }
-    }
-
-    va_start(ap, fmt);
-    vsnprintf(buf, sizeof(buf), fmt, ap);
-    va_end(ap);
-
-    len = strlen(buf);
-    ret = TEMP_FAILURE_RETRY(write(fd, buf, len));
-    if (ret < 0) {
-        if (errno != EBADF) {
-            ALOGE("Error writing " TRACE_MARKER_PATH ";errno=%d", errno);
-            close(fd);
-            fd = -1;
-        }
-        return;
-    } else if (ret < len) {
-        ALOGE("Short write on " TRACE_MARKER_PATH "; length=%zd", ret);
-    }
-}
-
-#define ULMK_LOG(X, fmt...) ({ \
-    ALOG##X(fmt);              \
-    trace_log(fmt);            \
-})
-
-static struct proc *proc_adj_lru(int oomadj) {
-  return (struct proc *)adjslot_tail(&procadjslot_list[ADJTOSLOT(oomadj)]);
-}
-
 // Note: returned entry is only an anchor and does not hold a valid process info.
 // When called from a non-main thread, adjslot_list_lock read lock should be taken.
 static struct proc *proc_adj_head(int oomadj) {
     return (struct proc *)&procadjslot_list[ADJTOSLOT(oomadj)];
-}
-
-// Protection level used while selecting a victim so that top-critical and home
-// apps are killed last.
-// PROTECT_HOME_AND_TOP: skip both home and top-critical processes.
-// PROTECT_TOP_ONLY:     allow killing home, still skip top-critical processes.
-// PROTECT_NONE:         no protection, everything is killable (final fallback).
-enum protect_level {
-    PROTECT_HOME_AND_TOP = 0,
-    PROTECT_TOP_ONLY,
-    PROTECT_NONE,
-};
-
-static bool proc_is_top_critical(struct proc *procp) {
-    // Top-critical processes include framework-tagged top/top-bound processes
-    // plus the top-app cpuset fallback for old framework payloads.
-    if (procp->ptype == PROC_TYPE_TOP || procp->ptype == PROC_TYPE_TOP_BOUND) {
-        return true;
-    }
-    // cpuset fallback: protect any process currently in the top-app cpuset,
-    // regardless of oom_score_adj. A foreground app that is still launching
-    // (e.g. stuck on its splash activity) sits at VISIBLE/PERCEPTIBLE adj
-    // (100/200) rather than 0 until its activity is resumed, but it is already
-    // placed in the top-app cpuset. Requiring adj<=0 here left that launch
-    // window unprotected and let such apps be killed as ordinary background
-    // apps in the first pass.
-    return proc_is_top_app(procp->pid);
-}
-
-// Returns true if procp must be skipped (protected) at the given protection level.
-static bool proc_is_protected(struct proc *procp, enum protect_level level) {
-    if (level == PROTECT_NONE) {
-        // Normally the final fallback protects nothing. But when this kill was
-        // triggered by a PSI/pressure signal (not a real watermark breach), keep
-        // foreground (top-critical) processes protected even here: they should
-        // only be sacrificed when memory is genuinely low (watermark) or as the
-        // not-responding last resort.
-        if (protect_fg_until_wmark && protect_foreground_this_kill &&
-                proc_is_top_critical(procp)) {
-            return true;
-        }
-        return false;
-    }
-    if (procp->ptype == PROC_TYPE_HOME && level == PROTECT_HOME_AND_TOP) {
-        return true;
-    }
-    if (proc_is_top_critical(procp)) {
-        return true;
-    }
-    return false;
 }
 
 // When called from a non-main thread, adjslot_list_lock read lock should be taken.
@@ -2856,26 +2143,15 @@ static struct proc *proc_adj_tail(int oomadj) {
     return (struct proc *)adjslot_tail(&procadjslot_list[ADJTOSLOT(oomadj)]);
 }
 
-// Like proc_adj_tail but skips processes protected at the given level. Walks from the
-// tail towards the head and returns the first non-protected process, or NULL.
-static struct proc *proc_adj_tail_protected(int oomadj, enum protect_level level) {
-    struct adjslot_list *head = &procadjslot_list[ADJTOSLOT(oomadj)];
-    struct adjslot_list *curr = head->prev;
-
-    while (curr != head) {
-        struct proc *procp = (struct proc *)curr;
-        if (!proc_is_protected(procp, level)) {
-            return procp;
-        }
-        curr = curr->prev;
-    }
-    return NULL;
-}
-
 // When called from a non-main thread, adjslot_list_lock read lock should be taken.
 static struct proc *proc_adj_prev(int oomadj, int pid) {
     struct adjslot_list *head = &procadjslot_list[ADJTOSLOT(oomadj)];
     struct adjslot_list *curr = adjslot_tail(&procadjslot_list[ADJTOSLOT(oomadj)]);
+
+    if (!curr) {
+	    // adjslot_tail may return NULL if the list was modified concurrently.
+	    return NULL;
+    }
 
     while (curr != head) {
         if (((struct proc *)curr)->pid == pid) {
@@ -2888,204 +2164,55 @@ static struct proc *proc_adj_prev(int oomadj, int pid) {
 }
 
 // Can be called only from the main thread.
-static struct proc *proc_get_heaviest(int oomadj, enum protect_level level) {
+static struct proc *proc_get_heaviest(int oomadj) {
     struct adjslot_list *head = &procadjslot_list[ADJTOSLOT(oomadj)];
     struct adjslot_list *curr = head->next;
     struct proc *maxprocp = NULL;
     int maxsize = 0;
     char buf[LINE_MAX];
 
-    /* Filter out PApps */
-    struct proc *maxprocp_pa = NULL;
-    int maxsize_pa = 0;
-    char *tmp_taskname;
-
     if ((curr != head) && (curr->next == head)) {
-        // Our list only has one process.  No need to access procfs for its size.
-        struct proc *only = (struct proc *)curr;
-        return proc_is_protected(only, level) ? NULL : only;
+        // Our list only has one process.  No need to access procfs for its size.
+        if (log_target_selection) {
+            ALOGI("Target %d is the only one at oom_adj_score %d",
+                  ((struct proc *)curr)->pid, oomadj);
+        }
+        return (struct proc *)curr;
     }
     while (curr != head) {
-        if (proc_is_protected((struct proc *)curr, level)) {
-            // Protected process: leave it for a later (less protected) pass.
-            curr = curr->next;
-            continue;
-        }
         int pid = ((struct proc *)curr)->pid;
-        long tasksize = proc_get_size(pid);
+        int tasksize = proc_get_size(pid);
         int64_t dmabuf_pss_bytes;
 
         // Include dmabuf_pss in the size calculation
         if (read_proc_dmabuf_stat("dmabuf_pss", pid, buf, sizeof(buf), &dmabuf_pss_bytes))
-            tasksize += dmabuf_pss_bytes / getpagesize();
+            tasksize += dmabuf_pss_bytes / pagesize;
 
         if (tasksize < 0) {
             struct adjslot_list *next = curr->next;
+            if (log_target_selection) {
+                ALOGI("Removing target %d at oom_adj_score %d", pid, oomadj);
+            }
             pid_remove(pid);
             curr = next;
         } else {
-            tmp_taskname = proc_get_name(pid, buf, sizeof(buf));
-            if (enable_preferred_apps && tmp_taskname != NULL && strstr(preferred_apps, tmp_taskname)) {
-                if (tasksize > maxsize_pa) {
-                    maxsize_pa = tasksize;
-                    maxprocp_pa = (struct proc *)curr;
+            if (tasksize > maxsize) {
+                maxsize = tasksize;
+                maxprocp = (struct proc *)curr;
+                if (log_target_selection) {
+                    ALOGI("Found heavier target %d at oom_adj_score %d with size %d",
+                          pid, oomadj, tasksize);
                 }
             } else {
-                if (tasksize > maxsize) {
-                    maxsize = tasksize;
-                    maxprocp = (struct proc *)curr;
+                if (log_target_selection) {
+                    ALOGI("Skipped smaller target %d at oom_adj_score %d with size %d",
+                          pid, oomadj, tasksize);
                 }
             }
             curr = curr->next;
         }
     }
-    if (maxsize > 0) {
-        return maxprocp;
-    } else {
-        return maxprocp_pa;
-    }
-}
-
-static bool has_kill_candidate(int min_score_adj, enum protect_level level) {
-    for (int i = OOM_SCORE_ADJ_MAX; i >= min_score_adj; i--) {
-        if (proc_adj_tail_protected(i, level)) {
-            return true;
-        }
-    }
-
-    if (!lazy_kill_weight_proc_enabled) {
-        return false;
-    }
-
-    for (int i = 0; i < WEIGHT_TO_SLOT_COUNT; i++) {
-        struct weightslot_list *head = &procweightslot_list[i];
-        struct weightslot_list *curr = head->prev;
-
-        while (curr != head) {
-            struct proc *procp = container_of(curr, struct proc, wsl);
-
-            if (procp->oomadj >= min_score_adj && !proc_is_protected(procp, level)) {
-                return true;
-            }
-            curr = curr->prev;
-        }
-    }
-
-    return false;
-}
-
-static bool only_home_or_top_left_to_kill(int min_score_adj) {
-    return !has_kill_candidate(min_score_adj, PROTECT_HOME_AND_TOP) &&
-            has_kill_candidate(min_score_adj, PROTECT_NONE);
-}
-
-/*
- * Allow lmkd to "find" shell scripts with oom_score_adj >= 0
- * Since we are not informed when a shell script exit, the generated
- * list may be obsolete. This case is handled by the loop in
- * find_and_kill_processes.
- */
-static long proc_get_script(void)
-{
-    static DIR* d = NULL;
-    struct dirent* de;
-    static char path[PATH_MAX];
-    static char line[LINE_MAX];
-    ssize_t len;
-    int fd, oomadj = OOM_SCORE_ADJ_MIN;
-    int r;
-    uint32_t pid;
-    long total_vm;
-    long tasksize = 0;
-    static bool retry_eligible = false;
-    struct timespec curr_tm;
-    static struct timespec last_traverse_time;
-    static bool check_time = false;
-
-    if (check_time) {
-        clock_gettime(CLOCK_MONOTONIC_COARSE, &curr_tm);
-        if (get_time_diff_ms(&last_traverse_time, &curr_tm) <
-                PSI_PROC_TRAVERSE_DELAY_MS) {
-            return 0;
-        }
-    }
-repeat:
-    if (!d && !(d = opendir("/proc"))) {
-        ALOGE("Failed to open /proc");
-        return 0;
-    }
-
-    while ((de = readdir(d))) {
-        if (sscanf(de->d_name, "%u", &pid) != 1) {
-            continue;
-        }
-
-        /* Don't attempt to kill init */
-        if (pid == 1) {
-            continue;
-        }
-
-        /*
-     * Don't attempt to kill kthreads. Rely on total_vm for this.
-     */
-        total_vm = proc_get_vm(pid);
-        if (total_vm <= 0) {
-            continue;
-        }
-
-        snprintf(path, sizeof(path), "/proc/%u/oom_score_adj", pid);
-        fd = open(path, O_RDONLY | O_CLOEXEC);
-        if (fd < 0) {
-            continue;
-        }
-
-        len = read_all(fd, line, sizeof(line) - 1);
-        close(fd);
-
-        if (len < 0) {
-            continue;
-        }
-
-        line[LINE_MAX - 1] = '\0';
-
-        if (sscanf(line, "%d", &oomadj) != 1) {
-            ALOGE("Parsing oomadj %s failed", line);
-            continue;
-        }
-
-        if (oomadj < 0) {
-            continue;
-        }
-
-        tasksize = proc_get_size(pid);
-        if (tasksize <= 0) {
-            continue;
-        }
-
-        retry_eligible = true;
-        check_time = false;
-        r = kill(pid, SIGKILL);
-        if (r) {
-            ALOGE("kill(%d): errno=%d", pid, errno);
-            tasksize = 0;
-        } else {
-            ULMK_LOG(I, "Kill native with pid %u, oom_adj %d, to free %ld pages",
-                            pid, oomadj, tasksize);
-        }
-
-        return tasksize;
-    }
-    closedir(d);
-    d = NULL;
-    if (retry_eligible) {
-        retry_eligible = false;
-        goto repeat;
-    }
-    check_time = true;
-    clock_gettime(CLOCK_MONOTONIC_COARSE, &last_traverse_time);
-    ALOGI("proc_get_script: No tasks are found to kill");
-
-    return 0;
+    return maxprocp;
 }
 
 static bool find_victim(int oom_score, int prev_pid, struct proc &target_proc) {
@@ -3243,7 +2370,7 @@ static int kill_one_process(struct proc* procp, int min_oom_score, struct kill_i
     int64_t dmabuf_rss_bytes;
     int64_t dmabuf_rss_kb;
     int64_t swap_kb;
-    char buf[BUF_MAX];
+    char buf[pagesize];
     char desc[LINE_MAX];
 
     if (!procp->valid || !read_proc_status(pid, buf, sizeof(buf))) {
@@ -3286,7 +2413,7 @@ static int kill_one_process(struct proc* procp, int min_oom_score, struct kill_i
         goto out;
     }
 
-    mem_st = stats_read_memory_stat(per_app_memcg, pid, uid, rss_kb * 1024, anon_rss_kb * 1024,
+    mem_st = stats_read_memory_stat(pid, rss_kb * 1024, anon_rss_kb * 1024,
                                     dmabuf_rss_bytes, swap_kb * 1024);
 
     snprintf(desc, sizeof(desc), "lmk,%d,%d,%d,%d,%d", pid, ki ? (int)ki->kill_reason : -1,
@@ -3319,7 +2446,7 @@ static int kill_one_process(struct proc* procp, int min_oom_score, struct kill_i
         kill_st.kill_reason = ki->kill_reason;
         kill_st.thrashing = ki->thrashing;
         kill_st.max_thrashing = ki->max_thrashing;
-        ULMK_LOG(I,"Kill s'%s' (%d), uid %d, oom_score_adj %d to free %" PRId64 "kB rss, %" PRId64
+        ALOGI("Kill '%s' (%d), uid %d, oom_score_adj %d to free %" PRId64 "kB rss, %" PRId64
               "kB anon rss, %" PRId64 "kB swap, %" PRId64 "kB dmabuf_pss, %" PRId64
               "kB dmabuf_rss; reason: %s",
               taskname, pid, uid, procp->oomadj, rss_kb, anon_rss_kb, swap_kb, dmabuf_pss_kb,
@@ -3328,7 +2455,7 @@ static int kill_one_process(struct proc* procp, int min_oom_score, struct kill_i
         kill_st.kill_reason = NONE;
         kill_st.thrashing = 0;
         kill_st.max_thrashing = 0;
-        ULMK_LOG(I,"Kill s'%s' (%d), uid %d, oom_score_adj %d to free %" PRId64 "kB rss, %" PRId64
+        ALOGI("Kill '%s' (%d), uid %d, oom_score_adj %d to free %" PRId64 "kB rss, %" PRId64
               "kb anon rss, %" PRId64 "kb swap, %" PRId64 "kB dmabuf_pss, %" PRId64 "kB dmabuf_rss",
               taskname, pid, uid, procp->oomadj, rss_kb, anon_rss_kb, swap_kb, dmabuf_pss_kb,
               dmabuf_rss_kb);
@@ -3342,6 +2469,7 @@ static int kill_one_process(struct proc* procp, int min_oom_score, struct kill_i
     kill_st.min_oom_score = min_oom_score;
     kill_st.free_mem_kb = mi->field.nr_free_pages * page_k;
     kill_st.free_swap_kb = get_free_swap(mi) * page_k;
+    kill_st.pid = static_cast<int32_t>(pid);
     stats_write_lmk_kill_occurred(&kill_st, mem_st);
 
     ctrl_data_write_lmk_kill_occurred((pid_t)pid, uid, rss_kb);
@@ -3361,149 +2489,64 @@ out:
  * Find one process to kill at or above the given oom_score_adj level.
  * Returns size of the killed process.
  */
-static int find_and_kill_weight_process(enum protect_level level, int min_score_adj,
-                                        struct kill_info *ki, union meminfo *mi,
-                                        struct wakeup_info *wi, struct timespec *tm,
-                                        struct psi_data *pd) {
-    for (int i = 0; i < WEIGHT_TO_SLOT_COUNT; i++) {
-        struct weightslot_list *head = &procweightslot_list[i];
-        struct weightslot_list *curr = head->prev;
-        struct proc *procp;
-
-        while (curr != head) {
-            procp = container_of(curr, struct proc, wsl);
-            struct weightslot_list *prev = curr->prev;
-
-            if (proc_is_protected(procp, level)) {
-                curr = prev;
-                continue;
-            }
-
-            int killed_size = kill_one_process(procp, min_score_adj, ki, mi, wi, tm, pd);
-
-            if (killed_size >= 0) {
-                if (debug_process_killing) {
-                    char buf[BUF_MAX];
-                    const char* proc_name = proc_get_name(procp->pid, buf, sizeof(buf));
-                    ALOGE("Find target kill app from weight list: "
-                        "name %s, weight: %d",
-                        proc_name, procp->weight);
-                }
-                return killed_size;
-            }
-            curr = prev;
-        }
-    }
-
-    return -1;
-}
-
 static int find_and_kill_process(int min_score_adj, struct kill_info *ki, union meminfo *mi,
                                  struct wakeup_info *wi, struct timespec *tm,
                                  struct psi_data *pd) {
     int i;
+    int killed_size = 0;
     bool choose_heaviest_task = kill_heaviest_task;
-    bool weight_list_logged = false;
+    static int last_miss_min_score = -1;
 
-    /*
-     * Kill in increasing order of protection so that home and top apps are killed last:
-     *   pass 1 (PROTECT_HOME_AND_TOP): only ordinary apps are eligible;
-     *   pass 2 (PROTECT_TOP_ONLY):     home becomes eligible (killed before top);
-     *   pass 3 (PROTECT_NONE):         top becomes eligible (killed last).
-     * find_and_kill_process kills at most one victim per call, so a later pass is only
-     * reached when no less-protected victim exists anywhere in [min_score_adj, MAX].
-     */
-    for (enum protect_level level = PROTECT_HOME_AND_TOP; level <= PROTECT_NONE;
-            level = (enum protect_level)(level + 1)) {
-        choose_heaviest_task = kill_heaviest_task;
-        for (i = OOM_SCORE_ADJ_MAX; i >= min_score_adj; i--) {
-            struct proc *procp;
+    for (i = OOM_SCORE_ADJ_MAX; i >= min_score_adj; i--) {
+        struct proc *procp;
 
-            if (!choose_heaviest_task && i <= PERCEPTIBLE_APP_ADJ) {
-                /*
-                 * If we have to choose a perceptible process, choose the heaviest one to
-                 * hopefully minimize the number of victims.
-                 */
-                choose_heaviest_task = true;
-            }
-
-            while (true) {
-                procp = choose_heaviest_task ?
-                    proc_get_heaviest(i, level) : proc_adj_tail_protected(i, level);
-
-                if (!procp)
-                    break;
-
-                if (debug_process_killing) {
-                    static const char* const protect_level_name[] = {
-                        "HOME_AND_TOP", "TOP_ONLY", "NONE"};
-                    char name_buf[BUF_MAX];
-                    const char* proc_name =
-                            proc_get_name(procp->pid, name_buf, sizeof(name_buf));
-                    ALOGI("Victim selected: pid=%d uid=%d oomadj=%d ptype=%d name=%s "
-                          "(protect_level=%s adj_slot=%d)",
-                          procp->pid, procp->uid, procp->oomadj, procp->ptype,
-                          proc_name ? proc_name : "<unknown>", protect_level_name[level], i);
-                }
-
-                int result = kill_one_process(procp, min_score_adj, ki, mi, wi, tm, pd);
-                if (result >= 0) {
-                    return result;
-                }
-            }
+        if (!choose_heaviest_task && i <= PERCEPTIBLE_APP_ADJ) {
+            /*
+             * If we have to choose a perceptible process, choose the heaviest one to
+             * hopefully minimize the number of victims.
+             */
+            choose_heaviest_task = true;
         }
 
-        if (lazy_kill_weight_proc_enabled) {
-            if (debug_process_killing && !weight_list_logged) {
-                // Log all processes in weight lists before attempting any kills
-                for (int i = 0; i < WEIGHT_TO_SLOT_COUNT; i++) {
-                    struct weightslot_list *head = &procweightslot_list[i];
-                    struct weightslot_list *curr = head->prev;
-                    struct proc *procp;
+        while (true) {
+            procp = choose_heaviest_task ?
+                proc_get_heaviest(i) : proc_adj_tail(i);
 
-                    ALOGI("Weight list[%d]", i);
-                    int j = 0;
-                    while (curr != head) {
-                        j++;
-                        procp = container_of(curr, struct proc, wsl);
-                        char buf[BUF_MAX];
-                        const char* proc_name = proc_get_name(procp->pid, buf, sizeof(buf));
-                        ALOGI("    %d : oomadj=%d, pid=%d, top-app=%s, process_name=%s",
-                            j, procp->oomadj, procp->pid,
-                            (procp->oomadj == 0 && proc_is_top_app(procp->pid)) ? "TRUE" : "FALSE",
-                            proc_name ? proc_name : "unknown");
-                        curr = curr->prev;
-                    }
+            if (!procp)
+                break;
+
+            if (log_target_selection) {
+                if (choose_heaviest_task) {
+                    ALOGI("Heaviest target %d selected at oom_adj_score %d",
+                          procp->pid, i);
+                } else {
+                    ALOGI("First target %d selected at oom_adj_score %d",
+                          procp->pid, i);
                 }
-                weight_list_logged = true;
             }
 
-            int weight_killed_size =
-                    find_and_kill_weight_process(level, min_score_adj, ki, mi, wi, tm, pd);
-            if (weight_killed_size >= 0) {
-                return weight_killed_size;
+            killed_size = kill_one_process(procp, min_score_adj, ki, mi, wi, tm, pd);
+            if (killed_size >= 0) {
+                last_miss_min_score = -1;
+                return killed_size;
             }
         }
     }
 
-    if (!min_score_adj && is_userdebug_or_eng_build) {
-        if (protect_fg_until_wmark && protect_foreground_this_kill) {
-            ULMK_LOG(D, "Skip /proc fallback while foreground protection is active");
-        } else {
-            return proc_get_script();
+    if (log_target_selection) {
+        // Skip reporting a miss if we already reported at the same level
+        if (min_score_adj != last_miss_min_score) {
+            ALOGI("No targets found at or below oom_adj_score %d", min_score_adj);
+            last_miss_min_score = min_score_adj;
         }
     }
 
-    return 0;
+    return killed_size;
 }
 
 static int64_t get_memory_usage(struct reread_data *file_data) {
     int64_t mem_usage;
     char *buf;
-
-    if ((file_data->fd == -1) && access(file_data->filename, F_OK)) {
-        return -1;
-    }
 
     if ((buf = reread_file(file_data)) == NULL) {
         return -1;
@@ -3547,18 +2590,21 @@ void record_low_pressure_levels(union meminfo *mi) {
     }
 }
 
+enum vmpressure_level upgrade_level(enum vmpressure_level level) {
+    return (enum vmpressure_level)((level < VMPRESS_LEVEL_CRITICAL) ?
+        level + 1 : level);
+}
+
+enum vmpressure_level downgrade_level(enum vmpressure_level level) {
+    return (enum vmpressure_level)((level > VMPRESS_LEVEL_LOW) ?
+        level - 1 : level);
+}
+
 enum zone_watermark {
     WMARK_MIN = 0,
     WMARK_LOW,
     WMARK_HIGH,
     WMARK_NONE
-};
-
-static const char *wmark_str[WMARK_NONE + 1] {
-    "min",
-    "low",
-    "high",
-    "none"
 };
 
 struct zone_watermarks {
@@ -3567,259 +2613,44 @@ struct zone_watermarks {
     long min_wmark;
 };
 
-struct zone_meminfo {
-    int64_t nr_free_pages;
-    int64_t cma_free;
-    int64_t nr_zone_inactive_file;
-    int64_t nr_zone_active_file;
-    struct zone_watermarks watermarks;
-};
-
-static bool should_consider_cache_free(uint32_t events, enum vmpressure_level level, bool in_compaction)
-{
-    if (cache_percent) {
-        if (in_compaction) {
-            //System is compacting memory. Happens during higher order allocations.
-            return false;
-        }
-        if (level < VMPRESS_LEVEL_CRITICAL) {
-            // For medium and low memory pressure events, consider cached pages as free.
-            return true;
-        }
-
-        if (!events && level == VMPRESS_LEVEL_CRITICAL) {
-            //for polled critical events, consider cached pages as free
-            return true;
-        }
-    }
-    return false;
-}
-
 static struct zone_watermarks watermarks;
+
 /*
  * Returns lowest breached watermark or WMARK_NONE.
  */
 static enum zone_watermark get_lowest_watermark(union meminfo *mi,
-                                                struct zone_meminfo *zmi, enum vmpressure_level level,
-                                                uint32_t events, bool in_compaction)
+                                                struct zone_watermarks *watermarks)
 {
-    struct zone_watermarks *watermarks = &zmi->watermarks;
-    int64_t nr_free_pages = zmi->nr_free_pages - zmi->cma_free;
-    int64_t nr_cached_pages = 0;
-    int64_t file_cache;
-    int64_t breached_wm_level = 0;
-    zone_watermark zm_breached = WMARK_NONE;
-    int64_t nr_swapcached = mi->field.swap_cached / page_k;
-    nr_free_pages += nr_swapcached;
+    int64_t nr_free_pages = mi->field.nr_free_pages - mi->field.cma_free;
 
-    if (should_consider_cache_free(events, level, in_compaction) || force_consider_cache) {
-        file_cache = zmi->nr_zone_inactive_file + zmi->nr_zone_active_file;
-        nr_cached_pages = file_cache > 0 ? (int64_t)(cache_percent * file_cache) : 0;
+    if (nr_free_pages < watermarks->min_wmark) {
+        return WMARK_MIN;
     }
-
-    if (nr_free_pages + nr_cached_pages < watermarks->min_wmark) {
-        zm_breached = WMARK_MIN;
-        breached_wm_level = watermarks->min_wmark;
+    if (nr_free_pages < watermarks->low_wmark) {
+        return WMARK_LOW;
     }
-    else if (nr_free_pages + nr_cached_pages * wbf_effective < wbf_effective * watermarks->low_wmark) {
-        zm_breached = WMARK_LOW;
-        breached_wm_level = wbf_effective * watermarks->low_wmark;
+    if (nr_free_pages < watermarks->high_wmark) {
+        return WMARK_HIGH;
     }
-    else if (nr_free_pages + nr_cached_pages * wbf_effective < wbf_effective * watermarks->high_wmark) {
-        zm_breached = WMARK_HIGH;
-        breached_wm_level = wbf_effective * watermarks->high_wmark;
-    }
-
-    if (debug_process_killing) {
-        if (zm_breached > WMARK_MIN) {
-            nr_cached_pages *= wbf_effective;
-        }
-
-        ULMK_LOG(D, "Aggregate wmarks: min: %ld low: %ld high: %ld (nr_free - nr_cma_free): %ld wbf_effective: %d",
-             watermarks->min_wmark, watermarks->low_wmark*wbf_effective, watermarks->high_wmark*wbf_effective,
-             nr_free_pages - nr_swapcached, wbf_effective);
-
-        ULMK_LOG(D, "smallest wmark breached: %s free_pages: %" PRId64
-             " cached_pages_considered_free: %" PRId64 " swapcached_included: %" PRId64 " breached_wm_level: %" PRId64,
-             wmark_str[zm_breached], nr_free_pages - nr_swapcached, nr_cached_pages, nr_swapcached, breached_wm_level);
-    }
-
-    return zm_breached;
+    return WMARK_NONE;
 }
 
-static void log_zone_watermarks(struct zoneinfo *zi) {
-    int i, j;
-    struct zoneinfo_node *node;
-    union zoneinfo_zone_fields *zone_fields;
-
-    if (!debug_process_killing) {
-        return;
-    }
-
-    for (i = 0; i < zi->node_count; i++) {
-        node = &zi->nodes[i];
-
-        for (j = 0; j < node->zone_count; j++) {
-            zone_fields = &node->zones[j].fields;
-
-            ULMK_LOG(D, "Zone: %d nr_free_pages: %" PRId64 " min: %" PRId64
-                 " low: %" PRId64 " high: %" PRId64 " present: %" PRId64
-                 " nr_cma_free: %" PRId64 " max_protection: %" PRId64
-                 " nr_zone_inactive_file: %" PRId64 " nr_zone_active_file: %" PRId64,
-                 j, zone_fields->field.nr_free_pages,
-                 zone_fields->field.min, zone_fields->field.low,
-                 zone_fields->field.high, zone_fields->field.present,
-                 zone_fields->field.nr_free_cma,
-                 node->zones[j].max_protection,
-                 zone_fields->field.nr_zone_inactive_file,
-                 zone_fields->field.nr_zone_active_file);
-        }
-    }
-}
-
-int64_t get_zone_pgskip_deltas_val(const char* name, int64_t *pgskip_deltas) {
-    int idx;
-
-    for (idx = 0; idx < VS_FIELD_COUNT; idx++) {
-        if (strcasestr(vmstat_field_names[idx], name) != NULL)
-            break;
-    }
-
-    if (idx == VS_FIELD_COUNT)
-        return -2;
-
-    return pgskip_deltas[PGSKIP_IDX(idx)];
-
-}
-
-void calc_zone_watermarks(struct zoneinfo *zi, struct zone_meminfo *zmi, int64_t *pgskip_deltas) {
-    struct zone_watermarks *watermarks;
-    char zone_name[LINE_MAX];
-    int64_t pgskip_deltas_val = -1;
-    int64_t max_high = 0;
-    int64_t max_low = 0;
-    int64_t max_min = 0;
-    int64_t max_protection = 0;
-
-    memset(zmi, 0, sizeof(struct zone_meminfo));
-    watermarks = &zmi->watermarks;
+void calc_zone_watermarks(struct zoneinfo *zi, struct zone_watermarks *watermarks) {
+    memset(watermarks, 0, sizeof(struct zone_watermarks));
 
     for (int node_idx = 0; node_idx < zi->node_count; node_idx++) {
         struct zoneinfo_node *node = &zi->nodes[node_idx];
-        int i = VS_PGSKIP_FIRST_ZONE;
         for (int zone_idx = 0; zone_idx < node->zone_count; zone_idx++) {
             struct zoneinfo_zone *zone = &node->zones[zone_idx];
 
-            while (pgskip_deltas[PGSKIP_IDX(i)]  < 0) ++i;
-
             if (!zone->fields.field.present) {
-                i++;
                 continue;
             }
 
-            strlcpy(zone_name, zone->name, LINE_MAX);
-            pgskip_deltas_val = get_zone_pgskip_deltas_val(zone_name, pgskip_deltas);
-
-            if (pgskip_deltas_val == -2)
-                pgskip_deltas_val = pgskip_deltas[PGSKIP_IDX(i++)];
-
-            if (debug_process_killing)
-                ALOGE("%s pgskip_deltas_val: %" PRId64 " pgskip_deltas[PGSKIP_IDX(i++)]: %" PRId64, __func__, pgskip_deltas_val, pgskip_deltas[PGSKIP_IDX(i++)]);
-
-            if (!pgskip_deltas_val) {
-                zmi->nr_free_pages += zone->fields.field.nr_free_pages;
-                zmi->cma_free += zone->fields.field.nr_free_cma;
-
-                /* When MGLRU is enabled, pgskip values are not reliable.
-                 * So, consider the file caches only from the zones with
-                 * watermark breached.
-                 */
-                bool consider_this_zone = force_consider_cache || MGLRU_status == 0 ||
-                        (zone->fields.field.nr_free_pages - zone->fields.field.nr_free_cma) <= zone->fields.field.high * wbf_effective;
-                if (consider_this_zone) {
-                    zmi->nr_zone_inactive_file += zone->fields.field.nr_zone_inactive_file;
-                    zmi->nr_zone_active_file += zone->fields.field.nr_zone_active_file;
-                }
-
-                max_high = std::max(max_high, zone->fields.field.high);
-                max_low = std::max(max_low, zone->fields.field.low);
-                max_min = std::max(max_min, zone->fields.field.min);
-                max_protection = std::max(max_protection, zone->max_protection);
-            }
+            watermarks->high_wmark += zone->max_protection + zone->fields.field.high;
+            watermarks->low_wmark += zone->max_protection + zone->fields.field.low;
+            watermarks->min_wmark += zone->max_protection + zone->fields.field.min;
         }
-
-        // Kernel watermarks are per zone. But LMK operates on a single watermark. So, consider only the worst case of zone watermark.
-        watermarks->high_wmark = max_high + max_protection;
-        watermarks->low_wmark = max_low + max_protection;
-        watermarks->min_wmark = max_min + max_protection;
-    }
-
-    if (debug_process_killing)
-        log_zone_watermarks(zi);
-}
-
-static void log_meminfo(union meminfo *mi)
-{
-    if (debug_process_killing) {
-        ULMK_LOG(D, "nr_free_pages: %" PRId64 " Cached: %" PRId64 " Unevictable: %" PRId64
-             " Shmem: %" PRId64 " SwapCached: %" PRId64
-             " active_anon: %" PRId64 " inactive_anon: %" PRId64 " cma_free: %" PRId64,
-             mi->field.nr_free_pages, mi->field.cached, mi->field.unevictable,
-             mi->field.shmem, mi->field.swap_cached,
-             mi->field.active_anon, mi->field.inactive_anon, mi->field.cma_free);
-    }
-}
-
-int32_t get_MGLRU_status() {
-    static struct reread_data file_data = {
-        .filename = LRUGEN_STATUS_PATH,
-        .fd = -1,
-    };
-    char *buf;
-
-    if ((buf = reread_file(&file_data)) == NULL) {
-        return MGLRU_status;
-    }
-
-    buf[16] = '\0'; //this cannot be more than 15 characters.
-    MGLRU_status = (int32_t)strtol(buf, NULL, 16);
-
-    if (debug_process_killing) {
-        ALOGD("MGLRU status : %d", MGLRU_status);
-    }
-
-    return MGLRU_status;
-}
-
-static void fill_log_pgskip_stats(union vmstat *vs, int64_t *init_pgskip, int64_t *pgskip_deltas)
-{
-    unsigned int i;
-
-    for (i = VS_PGSKIP_FIRST_ZONE; i <= VS_PGSKIP_LAST_ZONE; i++) {
-        if (vs->arr[i] >= 0) {
-            pgskip_deltas[PGSKIP_IDX(i)] = vs->arr[i] -
-                                           init_pgskip[PGSKIP_IDX(i)];
-        } else {
-            pgskip_deltas[PGSKIP_IDX(i)] = -1;
-        }
-    }
-
-    if (MGLRU_status > 0) {
-        /* When MGLRU is enabled, don't set the pgskip delta for Normal zone.
-           Because it could be because of page-isolation failure as well.
-           In which case, we need to consider Normal Zone watermarks and
-           free memory values for making kill decisions. */
-        pgskip_deltas[PGSKIP_IDX(VS_PGSKIP_NORMAL)] = 0;
-    }
-
-    if (debug_process_killing) {
-        ULMK_LOG(D, "pgskip deltas: DMA: %" PRId64 " DMA32: %" PRId64 " Normal: %" PRId64 " High: %"
-             PRId64 " Movable: %" PRId64,
-             pgskip_deltas[PGSKIP_IDX(VS_PGSKIP_DMA)],
-             pgskip_deltas[PGSKIP_IDX(VS_PGSKIP_DMA32)],
-             pgskip_deltas[PGSKIP_IDX(VS_PGSKIP_NORMAL)],
-             pgskip_deltas[PGSKIP_IDX(VS_PGSKIP_HIGH)],
-             pgskip_deltas[PGSKIP_IDX(VS_PGSKIP_MOVABLE)]);
     }
 }
 
@@ -3828,12 +2659,8 @@ static int update_zoneinfo_watermarks(struct zoneinfo *zi) {
         ALOGE("Failed to parse zoneinfo!");
         return -1;
     }
-    // TODO(b/406932837) additional parameter added to calc_zone_watermarks that needs
-    // to be accouted for this case.
-
-    // calc_zone_watermarks(zi, &watermarks);
-    // return 0;
-    return -1;
+    calc_zone_watermarks(zi, &watermarks);
+    return 0;
 }
 
 static int calc_swap_utilization(union meminfo *mi) {
@@ -3859,22 +2686,17 @@ static void __mp_event_psi(enum event_source source, union psi_event_data data,
         NO_RECLAIM = 0,
         KSWAPD_RECLAIM,
         DIRECT_RECLAIM,
-        DIRECT_RECLAIM_THROTTLE,
     };
     static int64_t init_ws_refault;
     static int64_t prev_workingset_refault;
     static int64_t base_file_lru;
-    static int64_t init_pgrefill;
     static int64_t init_pgscan_kswapd;
     static int64_t init_pgscan_direct;
-    static int64_t init_direct_throttle;
-    static int64_t init_pgskip[VS_PGSKIP_LAST_ZONE - VS_PGSKIP_FIRST_ZONE + 1];
+    static int64_t init_pgrefill;
     static bool killing;
     static int thrashing_limit = thrashing_limit_pct;
+    static struct timespec wmark_update_tm;
     static struct wakeup_info wi;
-    static struct zone_meminfo zone_mem_info;
-    static struct timespec last_pa_update_tm;
-    static int64_t init_compact_stall;
     static struct timespec thrashing_reset_tm;
     static int64_t prev_thrash_growth = 0;
     static bool check_filecache = false;
@@ -3894,26 +2716,12 @@ static void __mp_event_psi(enum event_source source, union psi_event_data data,
     enum zone_watermark wmark = WMARK_NONE;
     char kill_desc[LINE_MAX];
     bool cut_thrashing_limit = false;
-    unsigned int i;
     int min_score_adj = 0;
-    bool in_compaction = false;
     int swap_util = 0;
     int64_t swap_low_threshold;
     long since_thrashing_reset_ms;
     int64_t workingset_refault_file;
     bool critical_stall = false;
-    int64_t pgskip_deltas[VS_PGSKIP_LAST_ZONE - VS_PGSKIP_FIRST_ZONE + 1] = {0};
-    struct zoneinfo zi;
-    PerEventKillStateGuard per_event_kill_state_guard;
-    bool retried_with_force_consider_cache = false;
-
-    ULMK_LOG(D, "%s pressure event %s", level_name[level], events ?
-             "triggered" : "polling check");
-
-    if (events &&
-       (!poll_params->poll_handler || data.level >= poll_params->poll_handler->data)) {
-           wbf_effective = wmark_boost_factor;
-    }
     bool in_direct_reclaim;
     long direct_reclaim_duration_ms;
     bool in_kswapd_reclaim;
@@ -3950,33 +2758,11 @@ static void __mp_event_psi(enum event_source source, union psi_event_data data,
         record_wakeup_time(&curr_tm, events ? Event : Polling, &wi);
     }
 
-    if (level == VMPRESS_LEVEL_MEDIUM) {
-        if (enable_preferred_apps &&
-                (get_time_diff_ms(&last_pa_update_tm, &curr_tm) >= pa_update_timeout_ms)) {
-            if (!use_perf_api_for_pref_apps) {
-                if (perf_ux_engine_trigger) {
-                    perf_ux_engine_trigger(PAPP_OPCODE, preferred_apps);
-                }
-            } else {
-                if (perf_sync_request) {
-                    const char * tmp = perf_sync_request(PAPP_PERF_TRIGGER);
-                    if (tmp != NULL) {
-                        strlcpy(preferred_apps, tmp, std::min(strlen(tmp), (size_t)PREFERRED_OUT_LENGTH));
-                        free((void *)tmp);
-                    }
-                }
-            }
-            last_pa_update_tm = curr_tm;
-        }
-    }
-
     bool kill_pending = is_kill_pending();
     if (kill_pending && (kill_timeout_ms == 0 ||
         get_time_diff_ms(&last_kill_tm, &curr_tm) < static_cast<long>(kill_timeout_ms))) {
         /* Skip while still killing a process */
         wi.skipped_wakeups++;
-        ULMK_LOG(D, "Ignoring %s pressure event; kill already in progress",
-                 level_name[level]);
         goto no_kill;
     }
     /*
@@ -4011,26 +2797,6 @@ static void __mp_event_psi(enum event_source source, union psi_event_data data,
         initialized = true;
     }
 
-    if (debug_process_killing) {
-        ULMK_LOG(D, "nr_free_pages: %" PRId64 " nr_inactive_file: %" PRId64
-             " nr_active_file: %" PRId64  " workingset_refault: %" PRId64
-             " pgrefill: %" PRId64
-             " pgscan_kswapd: %" PRId64 " pgscan_direct: %" PRId64
-             " pgscan_direct_throttle: %" PRId64 " init_pgscan_direct: %" PRId64
-             " init_pgscan_kswapd: %" PRId64 " base_file_lru: %" PRId64
-             " init_ws_refault: %" PRId64 " free_swap: %" PRId64
-             " total_swap: %" PRId64 " swap_free_percentage: %" PRId64 "%%",
-             vs.field.nr_free_pages, vs.field.nr_inactive_file,
-             vs.field.nr_active_file, workingset_refault_file,
-             vs.field.pgrefill,
-             vs.field.pgscan_kswapd, vs.field.pgscan_direct,
-             vs.field.pgscan_direct_throttle, init_pgscan_direct,
-             init_pgscan_kswapd, base_file_lru, init_ws_refault,
-             mi.field.free_swap, mi.field.total_swap,
-             (mi.field.free_swap * 100) / (mi.field.total_swap + 1));
-    }
-    fill_log_pgskip_stats(&vs, init_pgskip, pgskip_deltas);
-
     /* Check free swap levels */
     if (swap_free_low_percentage) {
         swap_low_threshold = mi.field.total_swap * swap_free_low_percentage / 100;
@@ -4039,26 +2805,10 @@ static void __mp_event_psi(enum event_source source, union psi_event_data data,
         swap_low_threshold = 0;
     }
 
-    if (vs.field.compact_stall > init_compact_stall) {
-        init_compact_stall = vs.field.compact_stall;
-        in_compaction = true;
-    }
-
     if (memevent_listener) {
         in_direct_reclaim =
                 direct_reclaim_start_tm.tv_sec != 0 || direct_reclaim_start_tm.tv_nsec != 0;
         in_kswapd_reclaim = kswapd_start_tm.tv_sec != 0 || kswapd_start_tm.tv_nsec != 0;
-        /*
-         * when work with hw async compression, reclaim will end ealier than the real end time
-         * check vmstats again to avoid miss the reclaim status
-         */
-        if (!in_direct_reclaim) {
-            in_direct_reclaim = vs.field.pgscan_direct != init_pgscan_direct;
-        }
-        if (!in_kswapd_reclaim) {
-            in_kswapd_reclaim = (vs.field.pgscan_kswapd != init_pgscan_kswapd) ||
-                                (vs.field.pgrefill != init_pgrefill);
-        }
     } else {
         in_direct_reclaim = vs.field.pgscan_direct != init_pgscan_direct;
         in_kswapd_reclaim = (vs.field.pgscan_kswapd != init_pgscan_kswapd) ||
@@ -4070,60 +2820,19 @@ static void __mp_event_psi(enum event_source source, union psi_event_data data,
         init_pgscan_direct = vs.field.pgscan_direct;
         init_pgscan_kswapd = vs.field.pgscan_kswapd;
         init_pgrefill = vs.field.pgrefill;
-        for (i = VS_PGSKIP_FIRST_ZONE; i <= VS_PGSKIP_LAST_ZONE; i++) {
-            init_pgskip[PGSKIP_IDX(i)] = vs.arr[i];
-        }
         direct_reclaim_duration_ms = get_time_diff_ms(&direct_reclaim_start_tm, &curr_tm);
         reclaim = DIRECT_RECLAIM;
-    } else if (vs.field.pgscan_direct_throttle > init_direct_throttle) {
-        init_direct_throttle = vs.field.pgscan_direct_throttle;
-        reclaim = DIRECT_RECLAIM_THROTTLE;
     } else if (in_kswapd_reclaim) {
         init_pgscan_kswapd = vs.field.pgscan_kswapd;
         init_pgrefill = vs.field.pgrefill;
-        for (i = VS_PGSKIP_FIRST_ZONE; i <= VS_PGSKIP_LAST_ZONE; i++) {
-            init_pgskip[PGSKIP_IDX(i)] = vs.arr[i];
-        }
-        /*
-         * On a system with only 2 zones, pgrefill indicating that pages are not eligible.
-         * Then there may be real refilling happens for normal zone pages too.
-         *
-         * This makes to consider only normal zone stats when system is under reclaim, under
-         * calc_zone_watermarks.
-         */
-        if (MGLRU_status) {
-            pgskip_deltas[PGSKIP_IDX(VS_PGSKIP_MOVABLE)] = 1;
-        }
         reclaim = KSWAPD_RECLAIM;
-    } else if (workingset_refault_file == prev_workingset_refault) {
-        if (enable_preferred_apps &&
-                  (get_time_diff_ms(&last_pa_update_tm, &curr_tm) >= pa_update_timeout_ms)) {
-              if (!use_perf_api_for_pref_apps) {
-                  if (perf_ux_engine_trigger) {
-                      perf_ux_engine_trigger(PAPP_OPCODE, preferred_apps);
-                  }
-              } else {
-                  if (perf_sync_request) {
-                      const char * tmp = perf_sync_request(PAPP_PERF_TRIGGER);
-                      if (tmp != NULL) {
-                          strlcpy(preferred_apps, tmp, std::min(strlen(tmp), (size_t)PREFERRED_OUT_LENGTH));
-                          free((void *)tmp);
-                      }
-                  }
-              }
-              last_pa_update_tm = curr_tm;
-        }
-
-        if (!in_compaction || source == PSI) {
-            /* Skip if system is not reclaiming */
-            ULMK_LOG(D, "Ignoring %s pressure event; system is not in reclaim or compaction and no refaults",
-                     level_name[level]);
-            goto no_kill;
-        }
-    }
-
-    if (debug_process_killing) {
-        ULMK_LOG(D, "reclaim: %d in_compaction : %d", reclaim, in_compaction);
+    } else if ((workingset_refault_file == prev_workingset_refault) &&
+                (source == PSI)) {
+        /*
+         * Device is not thrashing and not reclaiming, bail out early until we see these stats
+         * changing
+         */
+        goto no_kill;
     }
 
     prev_workingset_refault = workingset_refault_file;
@@ -4173,8 +2882,6 @@ static void __mp_event_psi(enum event_source source, union psi_event_data data,
     } else {
         /* Calculate what % of the file-backed pagecache refaulted so far */
         thrashing = (workingset_refault_file - init_ws_refault) * 100 / (base_file_lru + 1);
-        ULMK_LOG(D, "thrashing: %" PRId64 "%% thrashing_limit: %d%%", thrashing,
-                 thrashing_limit);
     }
     /* Add previous cycle's decayed thrashing amount */
     thrashing += prev_thrash_growth;
@@ -4183,25 +2890,24 @@ static void __mp_event_psi(enum event_source source, union psi_event_data data,
     }
 
 update_watermarks:
-    kill_reason = NONE;
-    min_score_adj = 0;
-    cut_thrashing_limit = false;
-    kill_desc[0] = '\0';
+    /*
+     * Refresh watermarks:
+     * 1. watermarks haven't been initialized (high_wmark == 0)
+     * 2. per min in case user updated one of the margins if mem_event update_zoneinfo is NOT
+     *    supported.
+     */
+    if (watermarks.high_wmark == 0 || (!mem_event_update_zoneinfo_supported &&
+        get_time_diff_ms(&wmark_update_tm, &curr_tm) > 60000)) {
+        struct zoneinfo zi;
 
-    if (zoneinfo_parse(&zi) < 0) {
-        ALOGE("Failed to parse zoneinfo!");
-        return;
+        if (update_zoneinfo_watermarks(&zi) < 0) {
+            return;
+        }
+        wmark_update_tm = curr_tm;
     }
-
-    calc_zone_watermarks(&zi, &zone_mem_info, pgskip_deltas);
 
     /* Find out which watermark is breached if any */
-    wmark = get_lowest_watermark(&mi, &zone_mem_info, level, events, in_compaction);
-    log_meminfo(&mi);
-    if (level < VMPRESS_LEVEL_CRITICAL && (reclaim == DIRECT_RECLAIM ||
-            reclaim == DIRECT_RECLAIM_THROTTLE)) {
-        last_event_upgraded = true;
-    }
+    wmark = get_lowest_watermark(&mi, &watermarks);
 
     if (!psi_parse_mem(&psi_data)) {
         critical_stall = psi_data.mem_stats[PSI_FULL].avg10 > (float)stall_limit_critical;
@@ -4226,7 +2932,7 @@ update_watermarks:
         min_score_adj = vendor_kill_min_oom_score_adj;
         snprintf(kill_desc, sizeof(kill_desc),
             "vendor kill with the reason %d, min_score_adj %d", kill_reason, min_score_adj);
-    } else if (cycle_after_kill && wmark <= WMARK_LOW) {
+    } else if (cycle_after_kill && wmark < WMARK_LOW) {
         /*
          * Prevent kills not freeing enough memory which might lead to OOM kill.
          * This might happen when a process is consuming memory faster than reclaim can
@@ -4234,43 +2940,16 @@ update_watermarks:
          */
         min_score_adj = pressure_after_kill_min_score;
         kill_reason = PRESSURE_AFTER_KILL;
-        strlcpy(kill_desc, "min watermark is breached even after kill", sizeof(kill_desc));
-        min_score_adj = PERCEPTIBLE_RECENT_FOREGROUND_APP_ADJ;
-        if (wmark > WMARK_MIN) {
-            min_score_adj = VISIBLE_APP_ADJ;
-        }
-    } else if (reclaim == DIRECT_RECLAIM_THROTTLE) {
-        kill_reason = DIRECT_RECL_AND_THROT;
-        strlcpy(kill_desc, "system processes are being throttled", sizeof(kill_desc));
+        strncpy(kill_desc, "min watermark is breached even after kill", sizeof(kill_desc));
         kill_desc[sizeof(kill_desc) - 1] = '\0';
-        /* PSI-driven pressure, not a real watermark breach: protect foreground. */
-        protect_foreground_this_kill = true;
-    } else if (level == VMPRESS_LEVEL_CRITICAL && wmark <= WMARK_HIGH) {
+    } else if (level == VMPRESS_LEVEL_CRITICAL && events != 0 && wmark <= WMARK_HIGH) {
         /*
          * Device is too busy reclaiming memory which might lead to ANR.
          * Critical level is triggered when PSI complete stall (all tasks are blocked because
          * of the memory congestion) breaches the configured threshold.
-         */
-        kill_reason = CRITICAL_KILL;
-        strlcpy(kill_desc, "critical pressure and device is low on memory", sizeof(kill_desc));
-        min_score_adj = PERCEPTIBLE_RECENT_FOREGROUND_APP_ADJ;
-        /* PSI-driven pressure, not a real watermark breach: protect foreground. */
-        protect_foreground_this_kill = true;
-    } else if (level == VMPRESS_LEVEL_SUPER_CRITICAL && wmark <= WMARK_HIGH) {
-        /*
-         * Device is too busy reclaiming memory which might lead to ANR.
-         * Critical level is triggered when PSI complete stall (all tasks are blocked because
-         * of the memory congestion) breaches the configured threshold.
-         */
-        /*
-         * The preexisting NOT_RESPONDING event was only allowed 1 kill per psi window. Instead
-         * allow very agressive killing of all apps without considering thrashing, under the
-         * assumption that this event will not be triggered unless file cache is very small.
-         * Intended to kill memory stress tests which allocate memory with the intention of
-         * reaching OOM.
          */
         kill_reason = NOT_RESPONDING;
-        strlcpy(kill_desc, "device is not responding", sizeof(kill_desc));
+        strncpy(kill_desc, "device is not responding", sizeof(kill_desc));
         kill_desc[sizeof(kill_desc) - 1] = '\0';
     } else if (swap_is_low && thrashing > thrashing_limit_pct) {
         /* Page cache is thrashing while swap is low */
@@ -4283,7 +2962,7 @@ update_watermarks:
             min_score_adj = PERCEPTIBLE_APP_ADJ + 1;
         }
         check_filecache = true;
-    } else if (swap_is_low && wmark <= WMARK_HIGH) {
+    } else if (swap_is_low && wmark < WMARK_HIGH) {
         /* Both free memory and swap are low */
         kill_reason = LOW_MEM_AND_SWAP;
         snprintf(kill_desc, sizeof(kill_desc), "%s watermark is breached and swap is low (%"
@@ -4303,14 +2982,16 @@ update_watermarks:
         snprintf(kill_desc, sizeof(kill_desc), "%s watermark is breached and swap utilization"
             " is high (%d%% > %d%%)", wmark < WMARK_LOW ? "min" : "low",
             swap_util, swap_util_max);
-    } else if (wmark <= WMARK_HIGH && thrashing > thrashing_limit) {
+    } else if (wmark < WMARK_HIGH && thrashing > thrashing_limit) {
         /* Page cache is thrashing while memory is low */
         kill_reason = LOW_MEM_AND_THRASHING;
         snprintf(kill_desc, sizeof(kill_desc), "%s watermark is breached and thrashing (%"
             PRId64 "%%)", wmark < WMARK_LOW ? "min" : "low", thrashing);
         cut_thrashing_limit = true;
-        min_score_adj = VISIBLE_APP_ADJ;
-
+        /* Do not kill perceptible apps unless thrashing at critical levels */
+        if (thrashing < thrashing_critical_pct) {
+            min_score_adj = PERCEPTIBLE_APP_ADJ + 1;
+        }
         check_filecache = true;
     } else if (reclaim == DIRECT_RECLAIM && thrashing > thrashing_limit) {
         /* Page cache is thrashing while in direct reclaim (mostly happens on lowram devices) */
@@ -4319,8 +3000,9 @@ update_watermarks:
             PRId64 "%%)", thrashing);
         cut_thrashing_limit = true;
         /* Do not kill perceptible apps unless thrashing at critical levels */
-        min_score_adj = PERCEPTIBLE_APP_ADJ + 1;
-
+        if (thrashing < thrashing_critical_pct) {
+            min_score_adj = PERCEPTIBLE_APP_ADJ + 1;
+        }
         check_filecache = true;
     } else if (reclaim == DIRECT_RECLAIM && direct_reclaim_threshold_ms > 0 &&
                direct_reclaim_duration_ms > direct_reclaim_threshold_ms) {
@@ -4341,16 +3023,6 @@ update_watermarks:
             /* File cache is big enough, stop checking */
             check_filecache = false;
         }
-    } else if (reclaim == DIRECT_RECLAIM && wmark <= WMARK_HIGH) {
-        kill_reason = DIRECT_RECL_AND_LOW_MEM;
-        strlcpy(kill_desc, "device is in direct reclaim and low on memory", sizeof(kill_desc));
-        min_score_adj = PERCEPTIBLE_APP_ADJ;
-    } else if (in_compaction && wmark <= WMARK_HIGH) {
-        kill_reason = COMPACTION;
-        strlcpy(kill_desc, "device is in compaction and low on memory", sizeof(kill_desc));
-        min_score_adj = VISIBLE_APP_ADJ;
-        /* PSI-driven pressure, not a real watermark breach: protect foreground. */
-        protect_foreground_this_kill = true;
     }
 
     /* Check if a cached app should be killed */
@@ -4359,20 +3031,6 @@ update_watermarks:
         snprintf(kill_desc, sizeof(kill_desc), "%s watermark is breached",
             wmark < WMARK_LOW ? "min" : "low");
         min_score_adj = lowmem_min_oom_score;
-    }
-
-    if (use_harden_limit && kill_reason != NONE) {
-        int total_available_kb =
-            (mi.field.cached + mi.field.swap_cached + mi.field.nr_free_pages) * page_k;
-        if (total_available_kb > total_available_threshold_kb) {
-            kill_reason = NONE;
-            if (debug_process_killing) {
-                ALOGE("Skip killing, total_available_kb: %" PRId64 " kB "
-                        "total_available_threshold_kb: %" PRId64 " kB "
-                        "previous reason: %s",
-                        total_available_kb, total_available_threshold_kb, kill_desc);
-            }
-        }
     }
 
     /* Kill a process if necessary */
@@ -4388,7 +3046,7 @@ update_watermarks:
         /* Make sure watermarks are correct before the first kill */
         if (first_kill) {
             first_kill = false;
-            // watermarks.high_wmark = 0;  // force recomputation
+            watermarks.high_wmark = 0;  // force recomputation
             goto update_watermarks;
         }
 
@@ -4396,32 +3054,12 @@ update_watermarks:
         if (critical_stall) {
             min_score_adj = 0;
         }
-
-        if (!force_consider_cache && !retried_with_force_consider_cache &&
-                only_home_or_top_left_to_kill(min_score_adj)) {
-            force_consider_cache = true;
-            retried_with_force_consider_cache = true;
-            ULMK_LOG(D, "Only home/top kill candidates remain; recomputing watermarks with cache");
-            goto update_watermarks;
-        }
-
         psi_parse_io(&psi_data);
         psi_parse_cpu(&psi_data);
-        int pages_freed = 0;
-        // Kill Tier:
-        // 1. Ordinary apps from the adj and weight lists.
-        // 2. Home, if no ordinary candidates remain.
-        // 3. Top/top-bound, only as the final fallback.
-        pages_freed = find_and_kill_process(min_score_adj, &ki, &mi, &wi, &curr_tm, &psi_data);
+        int pages_freed = find_and_kill_process(min_score_adj, &ki, &mi, &wi, &curr_tm, &psi_data);
         if (pages_freed > 0) {
             killing = true;
             max_thrashing = 0;
-            /* Killed..Just reduce/increase the boost... */
-            if (kill_reason == CRITICAL_KILL || kill_reason == DIRECT_RECL_AND_THROT) {
-                wbf_effective =  std::min(wbf_effective + wbf_step, wmark_boost_factor);
-            } else {
-                wbf_effective = std::max(wbf_effective - wbf_step, 1);
-            }
             if (cut_thrashing_limit) {
                 /*
                  * Cut thrasing limit by thrashing_limit_decay_pct percentage of the current
@@ -4429,13 +3067,7 @@ update_watermarks:
                  */
                 thrashing_limit = (thrashing_limit * (100 - thrashing_limit_decay_pct)) / 100;
             }
-        } else {
-            ULMK_LOG(D, "No processes to kill with adj score >= %d",
-                     min_score_adj);
         }
-    } else {
-        ULMK_LOG(D, "Not killing for %s pressure event %s", level_name[level],
-                 events ? "trigger" : "polling check");
     }
 
 no_kill:
@@ -4452,25 +3084,14 @@ no_kill:
      * do not extend when kswapd reclaims because that might go on for a long time
      * without causing memory pressure
      */
-
-    if (events || killing || reclaim == DIRECT_RECLAIM || reclaim == DIRECT_RECLAIM_THROTTLE) {
-        if (count_upgraded_event >= psi_cont_event_thresh) {
-            poll_params->update = POLLING_CRIT_UPGRADE;
-            count_upgraded_event = 0;
-        } else if (!poll_params->poll_handler || data.level >= poll_params->poll_handler->data) {
-            poll_params->update = POLLING_START;
-            if (!killing) {
-                wbf_effective = std::max(wbf_effective - wbf_step, 1);
-            }
-        }
+    if (events || killing || reclaim == DIRECT_RECLAIM) {
+        poll_params->update = POLLING_START;
     }
 
     /* Decide the polling interval */
     if (swap_is_low || killing) {
         /* Fast polling during and after a kill or when swap is low */
         poll_params->polling_interval_ms = PSI_POLL_PERIOD_SHORT_MS;
-    } else if (level == VMPRESS_LEVEL_SUPER_CRITICAL) {
-        poll_params->polling_interval_ms = psi_poll_period_scrit_ms;
     } else {
         /* By default use long intervals */
         poll_params->polling_interval_ms = PSI_POLL_PERIOD_LONG_MS;
@@ -4490,8 +3111,238 @@ static std::string GetCgroupAttributePath(const char* attr) {
     return path;
 }
 
+// The implementation of this function relies on memcg statistics that are only available in the
+// v1 cgroup hierarchy.
+[[deprecated("memcg v1 is not supported after Dec. 2026")]]
+static void mp_event_common(int data, uint32_t events, struct polling_params *poll_params) {
+    int64_t mem_usage, memsw_usage;
+    int64_t mem_pressure;
+    union meminfo mi;
+    struct zoneinfo zi;
+    struct timespec curr_tm;
+    static unsigned long kill_skip_count = 0;
+    enum vmpressure_level level = (enum vmpressure_level)data;
+    long other_free = 0, other_file = 0;
+    int min_score_adj;
+    int minfree = 0;
+    static const std::string mem_usage_path = GetCgroupAttributePath("MemUsage");
+    static struct reread_data mem_usage_file_data = {
+        .filename = mem_usage_path.c_str(),
+        .fd = -1,
+    };
+    static const std::string memsw_usage_path = GetCgroupAttributePath("MemAndSwapUsage");
+    static struct reread_data memsw_usage_file_data = {
+        .filename = memsw_usage_path.c_str(),
+        .fd = -1,
+    };
+    static struct wakeup_info wi;
 
-static bool init_mp_psi(enum vmpressure_level level) {
+    mp_event_count++;
+    if (debug_process_killing) {
+        ALOGI("%s memory pressure event #%" PRIu64 " is triggered",
+              level_name[level], mp_event_count);
+    }
+
+    /* Start polling after initial PSI event */
+    if (events) {
+        /* Override polling params only if current event is more critical */
+        if (!poll_params->poll_handler || data > poll_params->poll_handler->data) {
+            poll_params->polling_interval_ms = PSI_POLL_PERIOD_SHORT_MS;
+            poll_params->update = POLLING_START;
+        }
+    }
+
+    if (clock_gettime(CLOCK_MONOTONIC_COARSE, &curr_tm) != 0) {
+        ALOGE("Failed to get current time");
+        return;
+    }
+
+    record_wakeup_time(&curr_tm, events ? Event : Polling, &wi);
+
+    if (kill_timeout_ms == 0 ||
+        get_time_diff_ms(&last_kill_tm, &curr_tm) < static_cast<long>(kill_timeout_ms)) {
+        /*
+         * If we're within the no-kill timeout, see if there's pending reclaim work
+         * from the last killed process. If so, skip killing for now.
+         */
+        if (is_kill_pending()) {
+            kill_skip_count++;
+            wi.skipped_wakeups++;
+            return;
+        }
+        /*
+         * Process is dead, stop waiting. This has no effect if pidfds are supported and
+         * death notification already caused waiting to stop.
+         */
+        stop_wait_for_proc_kill(true);
+    } else {
+        /*
+         * Killing took longer than no-kill timeout. Stop waiting for the last process
+         * to die because we are ready to kill again.
+         */
+        stop_wait_for_proc_kill(false);
+    }
+
+    if (kill_skip_count > 0) {
+        ALOGI("%lu memory pressure events were skipped after a kill!",
+              kill_skip_count);
+        kill_skip_count = 0;
+    }
+
+    if (meminfo_parse(&mi) < 0 || zoneinfo_parse(&zi) < 0) {
+        ALOGE("Failed to get free memory!");
+        return;
+    }
+
+    if (use_minfree_levels) {
+        int i;
+
+        other_free = mi.field.nr_free_pages - zi.totalreserve_pages;
+        if (mi.field.nr_file_pages > (mi.field.shmem + mi.field.unevictable + mi.field.swap_cached)) {
+            other_file = (mi.field.nr_file_pages - mi.field.shmem -
+                          mi.field.unevictable - mi.field.swap_cached);
+        } else {
+            other_file = 0;
+        }
+
+        min_score_adj = OOM_SCORE_ADJ_MAX + 1;
+        for (i = 0; i < lowmem_targets_size; i++) {
+            minfree = lowmem_minfree[i];
+            if (other_free < minfree && other_file < minfree) {
+                min_score_adj = lowmem_adj[i];
+                break;
+            }
+        }
+
+        if (min_score_adj == OOM_SCORE_ADJ_MAX + 1) {
+            if (debug_process_killing && lowmem_targets_size) {
+                ALOGI("Ignore %s memory pressure event "
+                      "(free memory=%ldkB, cache=%ldkB, limit=%ldkB)",
+                      level_name[level], other_free * page_k, other_file * page_k,
+                      (long)lowmem_minfree[lowmem_targets_size - 1] * page_k);
+            }
+            return;
+        }
+
+        goto do_kill;
+    }
+
+    if (level == VMPRESS_LEVEL_LOW) {
+        record_low_pressure_levels(&mi);
+    }
+
+    if (level_oomadj[level] > OOM_SCORE_ADJ_MAX) {
+        /* Do not monitor this pressure level */
+        return;
+    }
+
+    if ((mem_usage = get_memory_usage(&mem_usage_file_data)) < 0) {
+        goto do_kill;
+    }
+    if ((memsw_usage = get_memory_usage(&memsw_usage_file_data)) < 0) {
+        goto do_kill;
+    }
+
+    // Calculate percent for swappinness.
+    mem_pressure = (mem_usage * 100) / memsw_usage;
+
+    if (enable_pressure_upgrade && level != VMPRESS_LEVEL_CRITICAL) {
+        // We are swapping too much.
+        if (mem_pressure < upgrade_pressure) {
+            level = upgrade_level(level);
+            if (debug_process_killing) {
+                ALOGI("Event upgraded to %s", level_name[level]);
+            }
+        }
+    }
+
+    // If we still have enough swap space available, check if we want to
+    // ignore/downgrade pressure events.
+    if (get_free_swap(&mi) >=
+        mi.field.total_swap * swap_free_low_percentage / 100) {
+        // If the pressure is larger than downgrade_pressure lmk will not
+        // kill any process, since enough memory is available.
+        if (mem_pressure > downgrade_pressure) {
+            if (debug_process_killing) {
+                ALOGI("Ignore %s memory pressure", level_name[level]);
+            }
+            return;
+        } else if (level == VMPRESS_LEVEL_CRITICAL && mem_pressure > upgrade_pressure) {
+            if (debug_process_killing) {
+                ALOGI("Downgrade critical memory pressure");
+            }
+            // Downgrade event, since enough memory available.
+            level = downgrade_level(level);
+        }
+    }
+
+do_kill:
+    if (low_ram_device) {
+        /* For Go devices kill only one task */
+        if (find_and_kill_process(use_minfree_levels ? min_score_adj : level_oomadj[level],
+                                  NULL, &mi, &wi, &curr_tm, NULL) == 0) {
+            if (debug_process_killing) {
+                ALOGI("Nothing to kill");
+            }
+        }
+    } else {
+        int pages_freed;
+        static struct timespec last_report_tm;
+        static unsigned long report_skip_count = 0;
+
+        if (!use_minfree_levels) {
+            /* Free up enough memory to downgrate the memory pressure to low level */
+            if (mi.field.nr_free_pages >= low_pressure_mem.max_nr_free_pages) {
+                if (debug_process_killing) {
+                    ALOGI("Ignoring pressure since more memory is "
+                        "available (%" PRId64 ") than watermark (%" PRId64 ")",
+                        mi.field.nr_free_pages, low_pressure_mem.max_nr_free_pages);
+                }
+                return;
+            }
+            min_score_adj = level_oomadj[level];
+        }
+
+        pages_freed = find_and_kill_process(min_score_adj, NULL, &mi, &wi, &curr_tm, NULL);
+
+        if (pages_freed == 0 && min_score_adj == 0) {
+            lmkd_no_kill_candidates_hook();
+        }
+
+        if (pages_freed == 0) {
+            /* Rate limit kill reports when nothing was reclaimed */
+            if (get_time_diff_ms(&last_report_tm, &curr_tm) < FAIL_REPORT_RLIMIT_MS) {
+                report_skip_count++;
+                return;
+            }
+        }
+
+        /* Log whenever we kill or when report rate limit allows */
+        if (use_minfree_levels) {
+            ALOGI("Reclaimed %ldkB, cache(%ldkB) and free(%" PRId64 "kB)-reserved(%" PRId64 "kB) "
+                "below min(%ldkB) for oom_score_adj %d",
+                pages_freed * page_k,
+                other_file * page_k, mi.field.nr_free_pages * page_k,
+                zi.totalreserve_pages * page_k,
+                minfree * page_k, min_score_adj);
+        } else {
+            ALOGI("Reclaimed %ldkB at oom_score_adj %d", pages_freed * page_k, min_score_adj);
+        }
+
+        if (report_skip_count > 0) {
+            ALOGI("Suppressed %lu failed kill reports", report_skip_count);
+            report_skip_count = 0;
+        }
+
+        last_report_tm = curr_tm;
+    }
+    if (is_kill_pending()) {
+        /* pause polling if we are waiting for process death notification */
+        poll_params->update = POLLING_PAUSE;
+    }
+}
+
+static bool init_mp_psi(enum vmpressure_level level, bool use_new_strategy) {
     int fd;
 
     /* Do not register a handler if threshold_ms is not set */
@@ -4507,7 +3358,7 @@ static bool init_mp_psi(enum vmpressure_level level) {
         return false;
     }
 
-    vmpressure_hinfo[level].handler = mp_event_psi;
+    vmpressure_hinfo[level].handler = use_new_strategy ? mp_event_psi : mp_event_common;
     vmpressure_hinfo[level].data = level;
     if (register_psi_monitor(epollfd, fd, &vmpressure_hinfo[level]) < 0) {
         destroy_psi_monitor(fd);
@@ -4664,29 +3515,40 @@ static void init_memevent() {
 }
 
 static bool init_psi_monitors() {
+    /*
+     * When PSI is used on low-ram devices or on high-end devices without memfree levels
+     * use new kill strategy based on zone watermarks, free swap and thrashing stats.
+     * Also use the new strategy if memcg has not been mounted in the v1 cgroups hiearchy since
+     * the old strategy relies on memcg attributes that are available only in the v1 cgroups
+     * hiearchy.
+     */
+    bool use_new_strategy =
+        GET_LMK_PROPERTY(bool, "use_new_strategy", low_ram_device || !use_minfree_levels);
+    if (!use_new_strategy && memcg_version() != MemcgVersion::kV1) {
+        ALOGE("Old kill strategy can only be used with v1 cgroup hierarchy");
+        return false;
+    }
     /* In default PSI mode override stall amounts using system properties */
-    psi_thresholds[VMPRESS_LEVEL_MEDIUM].threshold_ms = psi_partial_stall_ms;
-    psi_thresholds[VMPRESS_LEVEL_CRITICAL].threshold_ms = psi_complete_stall_ms;
-    psi_thresholds[VMPRESS_LEVEL_SUPER_CRITICAL].threshold_ms = psi_complete_stall_scrit_ms;
+    if (use_new_strategy) {
+        /* Do not use low pressure level */
+        psi_thresholds[VMPRESS_LEVEL_LOW].threshold_ms = 0;
+        psi_thresholds[VMPRESS_LEVEL_MEDIUM].threshold_ms = psi_partial_stall_ms;
+        psi_thresholds[VMPRESS_LEVEL_CRITICAL].threshold_ms = psi_complete_stall_ms;
+    }
 
-    if (!init_mp_psi(VMPRESS_LEVEL_MEDIUM)) {
+    if (!init_mp_psi(VMPRESS_LEVEL_LOW, use_new_strategy)) {
         return false;
     }
-    if (!init_mp_psi(VMPRESS_LEVEL_CRITICAL)) {
-        destroy_mp_psi(VMPRESS_LEVEL_MEDIUM);
+    if (!init_mp_psi(VMPRESS_LEVEL_MEDIUM, use_new_strategy)) {
+        destroy_mp_psi(VMPRESS_LEVEL_LOW);
         return false;
     }
-    if (!init_mp_psi(VMPRESS_LEVEL_SUPER_CRITICAL)) {
-        destroy_mp_psi(VMPRESS_LEVEL_CRITICAL);
+    if (!init_mp_psi(VMPRESS_LEVEL_CRITICAL, use_new_strategy)) {
         destroy_mp_psi(VMPRESS_LEVEL_MEDIUM);
+        destroy_mp_psi(VMPRESS_LEVEL_LOW);
         return false;
     }
     return true;
-}
-
-static void kernel_event_handler(int data __unused, uint32_t events __unused,
-                                 struct polling_params *poll_params __unused) {
-    poll_kernel(kpoll_fd);
 }
 
 static bool init_monitors() {
@@ -4705,9 +3567,9 @@ static bool init_monitors() {
 }
 
 static void destroy_monitors() {
-    destroy_mp_psi(VMPRESS_LEVEL_SUPER_CRITICAL);
     destroy_mp_psi(VMPRESS_LEVEL_CRITICAL);
     destroy_mp_psi(VMPRESS_LEVEL_MEDIUM);
+    destroy_mp_psi(VMPRESS_LEVEL_LOW);
 }
 
 static void drop_reaper_comm() {
@@ -4792,7 +3654,6 @@ static void expand_fd_table(unsigned short num_fds) {
 }
 
 static int init(void) {
-    static struct event_handler_info kernel_poll_hinfo = { 0, kernel_event_handler };
     struct reread_data file_data = {
         .filename = ZONEINFO_PATH,
         .fd = -1,
@@ -4801,10 +3662,9 @@ static int init(void) {
     int i;
     int ret;
 
-    page_k = sysconf(_SC_PAGESIZE);
-    if (page_k == -1)
-        page_k = getpagesize();
-    page_k /= 1024;
+    // Initialize page size
+    pagesize = getpagesize();
+    page_k = pagesize / 1024;
 
     // Pre-expand the fdtable so we don't need to allocate when memory is low,
     // which could trigger direct reclaim while we're trying to kill.
@@ -4842,45 +3702,20 @@ static int init(void) {
     }
     maxevents++;
 
-    has_inkernel_module = !access(INKERNEL_MINFREE_PATH, W_OK);
-    use_inkernel_interface = has_inkernel_module && !enable_userspace_lmk;
-
-    if (use_inkernel_interface) {
-        ALOGI("Using in-kernel low memory killer interface");
-        if (init_poll_kernel()) {
-            epev.events = EPOLLIN;
-            epev.data.ptr = (void*)&kernel_poll_hinfo;
-            if (epoll_ctl(epollfd, EPOLL_CTL_ADD, kpoll_fd, &epev) != 0) {
-                ALOGE("epoll_ctl for lmk events failed (errno=%d)", errno);
-                close(kpoll_fd);
-                kpoll_fd = -1;
-            } else {
-                maxevents++;
-                /* let the others know it does support reporting kills */
-                property_set("sys.lmk.reportkills", "1");
-            }
+    // Do not register monitors until boot completed for devices configured
+    // for delaying monitors. This is done to save CPU cycles for low
+    // resource devices during boot up.
+    if (!delay_monitors_until_boot || property_get_bool("sys.boot_completed", false)) {
+        if (!init_monitors()) {
+            return -1;
         }
-    } else {
-        // Do not register monitors until boot completed for devices configured
-        // for delaying monitors. This is done to save CPU cycles for low
-        // resource devices during boot up.
-        if (!delay_monitors_until_boot || property_get_bool("sys.boot_completed", false)) {
-            if (!init_monitors()) {
-                return -1;
-            }
-        }
-        /* let the others know it does support reporting kills */
-        property_set("sys.lmk.reportkills", "1");
     }
+    /* let the others know it does support reporting kills */
+    property_set("sys.lmk.reportkills", "1");
 
     for (i = 0; i <= ADJTOSLOT(OOM_SCORE_ADJ_MAX); i++) {
         procadjslot_list[i].next = &procadjslot_list[i];
         procadjslot_list[i].prev = &procadjslot_list[i];
-    }
-
-    for (i = 0; i < WEIGHT_TO_SLOT_COUNT; i++) {
-        procweightslot_list[i].next = &procweightslot_list[i];
-        procweightslot_list[i].prev = &procweightslot_list[i];
     }
 
     memset(killcnt_idx, KILLCNT_INVALID_IDX, sizeof(killcnt_idx));
@@ -4955,51 +3790,10 @@ static void call_handler(struct event_handler_info* handler_info,
             get_time_diff_ms(&poll_params->poll_start_tm, &curr_tm) > psi_window_size_ms) {
             /* Polled for the duration of PSI window, time to stop */
             poll_params->poll_handler = NULL;
-            poll_params->paused_handler = NULL;
-            wbf_effective = wmark_boost_factor;
         }
-        break;
-    case POLLING_CRIT_UPGRADE:
-        poll_params->poll_start_tm = curr_tm;
-        if ((enum vmpressure_level)handler_info->data <= VMPRESS_LEVEL_CRITICAL)
-            poll_params->poll_handler = &vmpressure_hinfo[VMPRESS_LEVEL_CRITICAL];
         break;
     }
     watchdog.stop();
-}
-
-static void check_cont_lmkd_events(int lvl)
-{
-    static struct timespec tmed, tcrit, tupgrad;
-    struct timespec now, prev;
-
-    clock_gettime(CLOCK_MONOTONIC_COARSE, &now);
-
-    if (lvl == VMPRESS_LEVEL_MEDIUM) {
-        prev = tmed;
-        tmed = now;
-    } else {
-        prev = tcrit;
-        tcrit = now;
-    }
-
-    /*
-     * Consider it as contiguous if two successive medium/critical events fall
-     * in window + 1/2(window) period.
-     */
-    if (get_time_diff_ms(&prev, &now) < ((psi_window_size_ms * 3) >> 1)) {
-        if (get_time_diff_ms(&tupgrad, &now) > psi_window_size_ms) {
-            if (last_event_upgraded) {
-                count_upgraded_event++;
-                last_event_upgraded = false;
-                tupgrad = now;
-            } else {
-                count_upgraded_event = 0;
-            }
-        }
-    } else {
-        count_upgraded_event = 0;
-    }
 }
 
 static void mainloop(void) {
@@ -5102,11 +3896,6 @@ static void mainloop(void) {
             }
             if (evt->data.ptr) {
                 handler_info = (struct event_handler_info*)evt->data.ptr;
-                if (handler_info->handler == mp_event_psi &&
-                    (handler_info->data == VMPRESS_LEVEL_MEDIUM ||
-                     handler_info->data == VMPRESS_LEVEL_CRITICAL)) {
-                    check_cont_lmkd_events(handler_info->data);
-                }
                 call_handler(handler_info, &poll_params, evt->events);
             }
         }
@@ -5180,222 +3969,20 @@ static int on_boot_completed() {
     return res == BOOT_COMPLETED_NOTIF_SUCCESS ? 0 : -1;
 }
 
-static void create_handle_for_perf() {
-    handle_perfd = dlopen(PERFD_LIB, RTLD_NOW);
-}
-
-static void create_handle_for_iop() {
-    handle_iopd = dlopen(IOPD_LIB, RTLD_NOW);
-}
-
-
-static void close_handle_for_perf_iop() {
-    if (handle_perfd != NULL) {
-        dlclose(handle_perfd);
-    }
-
-    if (handle_iopd != NULL) {
-        dlclose(handle_iopd);
-    }
-}
-
-static void init_PreferredApps() {
-    void *handle = NULL;
-    if (!use_perf_api_for_pref_apps) {
-        create_handle_for_iop();
-        if (handle_iopd != NULL) {
-            perf_ux_engine_trigger = (void (*)(int, char *))dlsym(handle_iopd, "perf_ux_engine_trigger");
-        }
-    } else {
-        if (handle_perfd != NULL) {
-            perf_sync_request = (const char* (*)(int))dlsym(handle_perfd, "perf_sync_request");
-        }
-    }
-
-    if (perf_ux_engine_trigger || perf_sync_request) {
-        // Initialize preferred_apps
-        preferred_apps = (char *) malloc ( PREFERRED_OUT_LENGTH * sizeof(char));
-        if (preferred_apps == NULL) {
-            enable_preferred_apps = false;
-        } else {
-            memset(preferred_apps, 0, PREFERRED_OUT_LENGTH);
-            preferred_apps[0] = '\0';
-        }
-    } else {
-        ALOGE("Couldn't obtain API to obtain Preferred Apps");
-        enable_preferred_apps = false;
-    }
-}
-
-static void printLMKDConfigs() {
-    if (!debug_process_killing) {
-        return;
-    }
-
-    ALOGD("Configs :      enable_userspace_lmk : %5s", enable_userspace_lmk ? "true" : "false");
-    ALOGD("Configs :        kill_heaviest_task : %5s,    enable_preferred_apps : %5s, "
-          "use_perf_api_for_pref_apps : %s",
-           kill_heaviest_task ? "true" : "false",
-           enable_preferred_apps ? "true" : "false",
-           use_perf_api_for_pref_apps ? "true" : "false");
-    ALOGD("Configs :        psi_window_size_ms : %5d, psi_poll_period_scrit_ms : %5d",
-           psi_window_size_ms, psi_poll_period_scrit_ms);
-    ALOGD("Configs : Thresholds       - medium : %5d,                 critical : %5d,"
-          "             super critical : %5d",
-           psi_thresholds[VMPRESS_LEVEL_MEDIUM].threshold_ms,
-           psi_thresholds[VMPRESS_LEVEL_CRITICAL].threshold_ms,
-           psi_thresholds[VMPRESS_LEVEL_SUPER_CRITICAL].threshold_ms);
-    ALOGD("Configs :           kill_timeout_ms : %5lu,           low_ram_device : %5s,"
-          "              per_app_memcg : %5s", kill_timeout_ms,
-           low_ram_device ? "true" : "false",
-           per_app_memcg ? "true" : "false");
-    ALOGD("Configs :  swap_free_low_percentage : %5d,            swap_util_max : %5d",
-            swap_free_low_percentage, swap_util_max);
-    ALOGD("Configs :       thrashing_limit_pct : %5d,   thrashing_critical_pct : %5d,"
-            "  thrashing_limit_decay_pct : %5d",
-            thrashing_limit_pct, thrashing_critical_pct, thrashing_limit_decay_pct);
-    ALOGD("Configs :     psi_cont_event_thresh : %5d,     stall_limit_critical : %5ld,"
-            "           filecache_min_kb : %5ld",
-            psi_cont_event_thresh, (long)stall_limit_critical, (long)filecache_min_kb);
-    ALOGD("Configs :        wmark_boost_factor : %5d,            cache_percent :  %.2f",
-            wmark_boost_factor, cache_percent);
-}
-static void update_perf_props() {
-
-    enable_preferred_apps =
-    property_get_bool("ro.lmk.enable_preferred_apps", false);
-
-    /* Loading the vendor library at runtime to access property value */
-    PropVal (*perf_get_prop)(const char *, const char *) = NULL;
-    create_handle_for_perf();
-    if (handle_perfd != NULL) {
-        perf_get_prop = (PropVal (*)(const char *, const char *))dlsym(handle_perfd, "perf_get_prop");
-    }
-
-    if (!perf_get_prop) {
-        ALOGE("Couldn't get perf_get_prop function handle.");
-    } else {
-        char property[PROPERTY_VALUE_MAX];
-        char default_value[PROPERTY_VALUE_MAX];
-
-        /*Currently only the following properties introduced by Google
-        *are used outside. Hence their names are mirrored to _dup
-        *If it doesnot get value via get_prop it will use the value
-        *set by Google by default. To use the properties mentioned
-        *above, same can be followed*/
-        strlcpy(default_value, (kill_heaviest_task)? "true" : "false", PROPERTY_VALUE_MAX);
-        strlcpy(property, perf_get_prop("ro.lmk.kill_heaviest_task_dup", default_value).value,
-            PROPERTY_VALUE_MAX);
-        kill_heaviest_task = (!strncmp(property,"false",PROPERTY_VALUE_MAX))? false : true;
-
-        strlcpy(default_value, (protect_fg_until_wmark)? "true" : "false", PROPERTY_VALUE_MAX);
-        strlcpy(property, perf_get_prop("ro.lmk.protect_fg_until_wmark", default_value).value,
-            PROPERTY_VALUE_MAX);
-        protect_fg_until_wmark = (!strncmp(property,"false",PROPERTY_VALUE_MAX))? false : true;
-
-        snprintf(default_value, PROPERTY_VALUE_MAX, "%lu", (kill_timeout_ms));
-        strlcpy(property, perf_get_prop("ro.lmk.kill_timeout_ms_dup", default_value).value,
-            PROPERTY_VALUE_MAX);
-        kill_timeout_ms =  strtod(property, NULL);
-
-        snprintf(default_value, PROPERTY_VALUE_MAX, "%d", psi_window_size_ms);
-        strlcpy(property, perf_get_prop("ro.lmk.psi_window_size_ms", default_value).value,
-            PROPERTY_VALUE_MAX);
-        psi_window_size_ms = strtod(property, NULL);
-
-        snprintf(default_value, PROPERTY_VALUE_MAX, "%d", DEF_COMPLETE_STALL_SCRIT);
-        strlcpy(property, perf_get_prop("ro.lmk.psi_scrit_complete_stall_ms", default_value).value,
-            PROPERTY_VALUE_MAX);
-        psi_complete_stall_scrit_ms = strtod(property, NULL);
-
-        snprintf(default_value, PROPERTY_VALUE_MAX, "%d", PSI_POLL_PERIOD_SHORT_MS);
-        strlcpy(property, perf_get_prop("ro.lmk.psi_poll_period_scrit_ms", default_value).value,
-            PROPERTY_VALUE_MAX);
-        psi_poll_period_scrit_ms = strtod(property, NULL);
-
-        strlcpy(default_value, (use_minfree_levels)? "true" : "false", PROPERTY_VALUE_MAX);
-        strlcpy(property, perf_get_prop("ro.lmk.use_minfree_levels_dup", default_value).value,
-            PROPERTY_VALUE_MAX);
-        use_minfree_levels = (!strncmp(property,"false",PROPERTY_VALUE_MAX))? false : true;
-
-        snprintf(default_value, PROPERTY_VALUE_MAX, "%d", PSI_CONT_EVENT_THRESH);
-        strlcpy(property, perf_get_prop("ro.lmk.psi_cont_event_thresh", default_value).value,
-            PROPERTY_VALUE_MAX);
-        psi_cont_event_thresh = strtod(property, NULL);
-
-        snprintf(default_value, PROPERTY_VALUE_MAX, "%d", DEF_THRASHING);
-        strlcpy(property, perf_get_prop("ro.lmk.thrashing_threshold", default_value).value,
-            PROPERTY_VALUE_MAX);
-        thrashing_limit_pct = strtod(property, NULL);
-
-        snprintf(default_value, PROPERTY_VALUE_MAX, "%d", DEF_THRASHING_DECAY);
-        strlcpy(property, perf_get_prop("ro.lmk.thrashing_decay", default_value).value,
-            PROPERTY_VALUE_MAX);
-        thrashing_limit_decay_pct = strtod(property, NULL);
-
-        snprintf(default_value, PROPERTY_VALUE_MAX, "%d", DEF_LOW_SWAP);
-        strlcpy(property, perf_get_prop("ro.lmk.nstrat_low_swap", default_value).value,
-            PROPERTY_VALUE_MAX);
-        swap_free_low_percentage = strtod(property, NULL);
-
-        snprintf(default_value, PROPERTY_VALUE_MAX, "%d", psi_partial_stall_ms);
-        strlcpy(property, perf_get_prop("ro.lmk.nstrat_psi_partial_ms", default_value).value,
-            PROPERTY_VALUE_MAX);
-        psi_partial_stall_ms = strtod(property, NULL);
-
-        snprintf(default_value, PROPERTY_VALUE_MAX, "%d", psi_complete_stall_ms);
-        strlcpy(property, perf_get_prop("ro.lmk.nstrat_psi_complete_ms", default_value).value,
-            PROPERTY_VALUE_MAX);
-        psi_complete_stall_ms = strtod(property, NULL);
-
-        /*The following properties are not intoduced by Google
-        *hence kept as it is */
-        strlcpy(property, perf_get_prop("ro.lmk.enable_userspace_lmk", "false").value, PROPERTY_VALUE_MAX);
-        enable_userspace_lmk = (!strncmp(property,"false",PROPERTY_VALUE_MAX))? false : true;
-        strlcpy(property, perf_get_prop("ro.lmk.enable_preferred_apps", "false").value, PROPERTY_VALUE_MAX);
-        enable_preferred_apps = (!strncmp(property,"false",PROPERTY_VALUE_MAX))? false : true;
-        strlcpy(property, perf_get_prop("ro.vendor.use_perf_hal_for_preferredapps", "false").value, PROPERTY_VALUE_MAX);
-        use_perf_api_for_pref_apps = (!strncmp(property,"false",PROPERTY_VALUE_MAX))? false : true;
-        snprintf(default_value, PROPERTY_VALUE_MAX, "%d", wmark_boost_factor);
-        strlcpy(property,
-            perf_get_prop("ro.lmk.nstrat_wmark_boost_factor", default_value).value,
-            PROPERTY_VALUE_MAX);
-        wmark_boost_factor = strtod(property, NULL);
-        wbf_effective = wmark_boost_factor;
-
-        snprintf(default_value, PROPERTY_VALUE_MAX, "%f", cache_percent);
-        strlcpy(property, perf_get_prop("ro.lmk.cache_percent", default_value).value, PROPERTY_VALUE_MAX);
-        cache_percent = (float)(strtod(property, NULL) * 0.01);
-
-        snprintf(default_value, PROPERTY_VALUE_MAX, "%lu", (total_available_threshold_kb));
-        strlcpy(property, perf_get_prop("ro.lmk.total_available_threshold_kb", default_value).value,
-            PROPERTY_VALUE_MAX);
-        total_available_threshold_kb = strtod(property, NULL);
-
-        strlcpy(property, perf_get_prop("ro.lmk.use_harden_limit", "false").value,
-            PROPERTY_VALUE_MAX);
-        use_harden_limit = (!strncmp(property,"false",PROPERTY_VALUE_MAX))? false : true;
-
-        //Update kernel interface during re-init.
-        use_inkernel_interface = has_inkernel_module && !enable_userspace_lmk;
-    }
-
-    /* Load IOP library for PApps */
-    if (enable_preferred_apps) {
-        init_PreferredApps();
-    }
-
-    MGLRU_status = get_MGLRU_status();
-
-    printLMKDConfigs();
-}
-
 static bool update_props() {
     /* By default disable low level vmpressure events */
+    level_oomadj[VMPRESS_LEVEL_LOW] =
+        GET_LMK_PROPERTY(int32, "low", OOM_SCORE_ADJ_MAX + 1);
+    level_oomadj[VMPRESS_LEVEL_MEDIUM] =
+        GET_LMK_PROPERTY(int32, "medium", 800);
+    level_oomadj[VMPRESS_LEVEL_CRITICAL] =
+        GET_LMK_PROPERTY(int32, "critical", 0);
     debug_process_killing = GET_LMK_PROPERTY(bool, "debug", false);
-    is_userdebug_or_eng_build = property_get_bool("ro.debuggable", false);
+    log_target_selection = GET_LMK_PROPERTY(bool, "log_target_selection", false);
 
     /* By default disable upgrade/downgrade logic */
+    enable_pressure_upgrade =
+        GET_LMK_PROPERTY(bool, "critical_upgrade", false);
     upgrade_pressure =
         (int64_t)GET_LMK_PROPERTY(int32, "upgrade_pressure", 100);
     downgrade_pressure =
@@ -5442,8 +4029,6 @@ static bool update_props() {
 
     reaper.enable_debug(debug_process_killing);
 
-    // Update Perf Properties
-    update_perf_props();
     /* Call the update props hook */
     if (!lmkd_update_props_hook()) {
         ALOGE("Failed to update LMKD hook props.");
@@ -5473,30 +4058,28 @@ int main(int argc, char **argv) {
     ctx = create_android_logger(KILLINFO_LOG_TAG);
 
     if (!init()) {
-        if (!use_inkernel_interface) {
-            /*
-             * MCL_ONFAULT pins pages as they fault instead of loading
-             * everything immediately all at once. (Which would be bad,
-             * because as of this writing, we have a lot of mapped pages we
-             * never use.) Old kernels will see MCL_ONFAULT and fail with
-             * EINVAL; we ignore this failure.
-             *
-             * N.B. read the man page for mlockall. MCL_CURRENT | MCL_ONFAULT
-             * pins ⊆ MCL_CURRENT, converging to just MCL_CURRENT as we fault
-             * in pages.
-             */
-            /* CAP_IPC_LOCK required */
-            if (mlockall(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT) && (errno != EINVAL)) {
-                ALOGW("mlockall failed %s", strerror(errno));
-            }
+        /*
+         * MCL_ONFAULT pins pages as they fault instead of loading
+         * everything immediately all at once. (Which would be bad,
+         * because as of this writing, we have a lot of mapped pages we
+         * never use.) Old kernels will see MCL_ONFAULT and fail with
+         * EINVAL; we ignore this failure.
+         *
+         * N.B. read the man page for mlockall. MCL_CURRENT | MCL_ONFAULT
+         * pins ⊆ MCL_CURRENT, converging to just MCL_CURRENT as we fault
+         * in pages.
+         */
+        /* CAP_IPC_LOCK required */
+        if (mlockall(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT) && (errno != EINVAL)) {
+            ALOGW("mlockall failed %s", strerror(errno));
+        }
 
-            /* CAP_NICE required */
-            struct sched_param param = {
-                    .sched_priority = 1,
-            };
-            if (sched_setscheduler(0, SCHED_FIFO, &param)) {
-                ALOGW("set SCHED_FIFO failed %s", strerror(errno));
-            }
+        /* CAP_NICE required */
+        struct sched_param param = {
+                .sched_priority = 1,
+        };
+        if (sched_setscheduler(0, SCHED_FIFO, &param)) {
+            ALOGW("set SCHED_FIFO failed %s", strerror(errno));
         }
 
         if (init_reaper()) {
@@ -5512,7 +4095,7 @@ int main(int argc, char **argv) {
     }
 
     android_log_destroy(&ctx);
-    close_handle_for_perf_iop();
+
     ALOGI("exiting");
     return 0;
 }
