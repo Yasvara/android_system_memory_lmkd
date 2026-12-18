@@ -35,48 +35,58 @@ cc_defaults {
     ],
 }
 
-cc_binary {
-    name: "lmkd",
+rust_library_rlib {
+    name: "liblmkd_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "lmkd_rs",
+    edition: "2021",
+    srcs: ["rust/src/lib.rs"],
+    rustlibs: [
+        "libyasvara_hw",
+    ],
+    features: [
+        "yasvara_hw",
+    ],
+    host_supported: true,
+}
 
-    srcs: [
-        "lmkd.cpp",
-        "reaper.cpp",
-        "watchdog.cpp",
+rust_binary {
+    name: "lmkd",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "lmkd",
+    edition: "2021",
+    srcs: ["rust/src/main.rs"],
+    rustlibs: [
+        "liblmkd_rs",
+        "libyasvara_hw",
     ],
-    shared_libs: [
-        "libbase",
-        "libcutils",
-        "liblog",
-        "libmemevents",
-        "libprocessgroup",
-        "libpsi",
-    ],
-    static_libs: [
-        "libstatslogc",
-        "liblmkd_utils",
-    ],
-    header_libs: [
-        "bpf_headers",
-    ],
-    local_include_dirs: ["include"],
-    cflags: [
-        "-Wall",
-        "-Werror",
-        "-Wextra",
+    features: [
+        "yasvara_hw",
     ],
     init_rc: ["lmkd.rc"],
-    defaults: [
-        "stats_defaults",
-        "lmkd_hooks_defaults",
+}
+
+rust_test {
+    name: "lmkd_rs_test",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "lmkd_rs_test",
+    edition: "2021",
+    srcs: ["rust/src/lib.rs"],
+    rustlibs: [
+        "libyasvara_hw",
     ],
-    logtags: ["event.logtags"],
-    afdo: true,
+    features: [
+        "yasvara_hw",
+    ],
+    host_supported: true,
+    test_suites: ["general-tests"],
 }
 
 cc_library_static {
     name: "libstatslogc",
     srcs: ["statslog.cpp"],
     local_include_dirs: ["include"],
+    logtags: ["event.logtags"],
     cflags: [
         "-Wall",
         "-Werror",
